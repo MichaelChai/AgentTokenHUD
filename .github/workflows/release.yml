@@ -1,0 +1,93 @@
+name: Release macOS App
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version without leading v (e.g. 1.0.0)"
+        required: true
+        default: "1.0.0"
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    name: Build & Publish macOS (Apple Silicon)
+    runs-on: macos-15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release version & tag
+        id: meta
+        run: |
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            VERSION="${{ inputs.version }}"
+            TAG="v${VERSION}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+            VERSION="${TAG#v}"
+          fi
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Run unit tests
+        run: swift test
+
+      - name: Package arm64 DMG & ZIP
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          chmod +x scripts/bundle.sh scripts/package-dmg.sh
+          ./scripts/package-dmg.sh
+
+      - name: Prepare release notes
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          sed 's/^          //' <<'EOF' | sed "s/__VERSION__/${VERSION}/g; s/__TAG__/${TAG}/g" > dist/RELEASE_NOTES.md
+          ## AgentTokenHUD __TAG__ (macOS Apple Silicon)
+
+          ### 下载文件
+          - **DMG 安装包（推荐）**：`AgentTokenHUD-__VERSION__-arm64.dmg` — 双击挂载后将 `AgentTokenHUD.app` 拖入 `Applications` 即可。
+          - **ZIP 压缩包**：`AgentTokenHUD-__VERSION__-arm64.zip`
+          - **校验文件**：`SHA256SUMS.txt`
+
+          ### 系统要求
+          - macOS 14.0+（Apple Silicon / M 系列芯片）
+
+          ### 首次打开说明（开源免费自签名版本）
+          本应用为开源免费自签名版本，未经过付费 Apple 公证，首次打开时如遇 macOS Gatekeeper 拦截，任选以下方式放行（仅首次需要）：
+          1. **图形界面**：打开「系统设置 → 隐私与安全性」，滑到底部点击 **「仍要打开」**；
+          2. **终端命令**：
+             ```bash
+             xattr -cr /Applications/AgentTokenHUD.app
+             ```
+          EOF
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" \
+              "dist/AgentTokenHUD-${VERSION}-arm64.dmg" \
+              "dist/AgentTokenHUD-${VERSION}-arm64.zip" \
+              "dist/SHA256SUMS.txt" \
+              --clobber
+          else
+            gh release create "${TAG}" \
+              "dist/AgentTokenHUD-${VERSION}-arm64.dmg" \
+              "dist/AgentTokenHUD-${VERSION}-arm64.zip" \
+              "dist/SHA256SUMS.txt" \
+              --title "AgentTokenHUD ${TAG}" \
+              --notes-file dist/RELEASE_NOTES.md
+          fi

@@ -1,0 +1,20 @@
+.DS_Store
+.build/
+.swiftpm/
+dist/
+*.xcodeproj
+*.xcworkspace
+DerivedData/
+xcuserdata/
+.vscode/
+.idea/
+*.log
+
+# Secrets, certificates & temporary build artifacts
+.env
+.env.*
+*.p12
+*.cer
+*.mobileprovision
+Resources/AppIcon.iconset/
+
