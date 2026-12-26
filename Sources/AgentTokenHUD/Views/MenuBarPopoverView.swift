@@ -43,21 +43,12 @@ public struct MenuBarPopoverView: View {
     }
 }
 
-// MARK: - Scrollable Body (Applies macOS 27 swipeActionsContainer when available)
+// MARK: - Scrollable Body
 
 private struct PopoverScrollBody: View {
     let store: UsageStore
 
     var body: some View {
-        if #available(macOS 27, *) {
-            scrollContent
-                .swipeActionsContainer()
-        } else {
-            scrollContent
-        }
-    }
-
-    private var scrollContent: some View {
         ScrollView(.vertical, showsIndicators: true) {
             VStack(alignment: .leading, spacing: 12) {
                 SummaryBannerView(
@@ -377,11 +368,9 @@ private struct ConversationsSectionView: View {
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.secondary)
 
-                if #available(macOS 27, *) {
-                    Text("左/右滑可固定或复制")
-                        .font(.caption2)
-                        .foregroundStyle(.tertiary)
-                }
+                Text("点击展开 · 悬停或右键固定/复制")
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
 
                 Spacer()
 
@@ -509,9 +498,12 @@ private struct ConversationRowView: View {
     let onTogglePin: () -> Void
     let onCopySummary: () -> Void
 
+    @State private var isHovering = false
+    @State private var didJustCopy = false
+
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
-            HStack(alignment: .firstTextBaseline, spacing: 6) {
+            HStack(alignment: .center, spacing: 6) {
                 Circle()
                     .fill(session.isActive ? Color.green : session.agent.accentColor.opacity(0.65))
                     .frame(width: 6, height: 6)
@@ -536,6 +528,37 @@ private struct ConversationRowView: View {
                 }
 
                 Spacer(minLength: 4)
+
+                if isHovering || didJustCopy {
+                    HStack(spacing: 4) {
+                        Button(action: onTogglePin) {
+                            Image(systemName: isPinned ? "pin.slash.fill" : "pin")
+                                .font(.caption2)
+                                .foregroundStyle(isPinned ? AnyShapeStyle(.orange) : AnyShapeStyle(.secondary))
+                                .padding(3)
+                                .background(Color.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 4))
+                        }
+                        .buttonStyle(.plain)
+                        .help(isPinned ? "取消固定到悬浮窗" : "固定到悬浮窗")
+
+                        Button {
+                            onCopySummary()
+                            didJustCopy = true
+                            Task { @MainActor in
+                                try? await Task.sleep(for: .seconds(1.2))
+                                didJustCopy = false
+                            }
+                        } label: {
+                            Image(systemName: didJustCopy ? "checkmark" : "doc.on.doc")
+                                .font(.caption2)
+                                .foregroundStyle(didJustCopy ? AnyShapeStyle(.green) : AnyShapeStyle(.secondary))
+                                .padding(3)
+                                .background(Color.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 4))
+                        }
+                        .buttonStyle(.plain)
+                        .help("复制 Token 摘要")
+                    }
+                }
 
                 Text(TokenFormatter.compactTokens(session.tokens.totalTokens))
                     .font(.caption.bold().monospacedDigit())
@@ -588,21 +611,10 @@ private struct ConversationRowView: View {
             }
         }
         .padding(8)
-        .background(Color.primary.opacity(isExpanded ? 0.07 : 0.035), in: RoundedRectangle(cornerRadius: 8))
+        .background(Color.primary.opacity(isExpanded ? 0.07 : (isHovering ? 0.055 : 0.035)), in: RoundedRectangle(cornerRadius: 8))
         .contentShape(Rectangle())
+        .onHover { isHovering = $0 }
         .onTapGesture(perform: onToggleExpand)
-        .swipeActions(edge: .leading, allowsFullSwipe: true) {
-            Button(action: onTogglePin) {
-                Label(isPinned ? "取消固定" : "固定到悬浮窗", systemImage: isPinned ? "pin.slash" : "pin.fill")
-            }
-            .tint(.orange)
-        }
-        .swipeActions(edge: .trailing, allowsFullSwipe: true) {
-            Button(action: onCopySummary) {
-                Label("复制摘要", systemImage: "doc.on.doc")
-            }
-            .tint(.blue)
-        }
         .contextMenu {
             Button(action: onTogglePin) {
                 Label(isPinned ? "取消固定到悬浮窗" : "固定到悬浮窗", systemImage: isPinned ? "pin.slash" : "pin")

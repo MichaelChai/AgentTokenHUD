@@ -90,21 +90,25 @@ private struct FloatingHUDPillView: View {
                     .foregroundStyle(ThemeHelpers.quotaColor(remainingPercent: lowestQuota.remainingPercent))
             }
 
-            if isHovering && !clickThrough {
+            if !clickThrough {
                 Divider().frame(height: 12)
-                Button(action: onToggleMode) {
-                    Image(systemName: "rectangle.expand.vertical")
-                        .font(.caption2)
-                }
-                .buttonStyle(.plain)
-                .help("展开为迷你卡片")
+                HStack(spacing: 6) {
+                    Button(action: onToggleMode) {
+                        Image(systemName: "rectangle.expand.vertical")
+                            .font(.caption2)
+                    }
+                    .buttonStyle(.plain)
+                    .help("展开为迷你卡片")
 
-                Button(action: onHideHUD) {
-                    Image(systemName: "xmark")
-                        .font(.caption2.weight(.semibold))
+                    Button(action: onHideHUD) {
+                        Image(systemName: "xmark")
+                            .font(.caption2.weight(.semibold))
+                    }
+                    .buttonStyle(.plain)
+                    .help("隐藏悬浮窗（可在菜单栏随时重新开启）")
                 }
-                .buttonStyle(.plain)
-                .help("隐藏悬浮窗（可在菜单栏随时重新开启）")
+                .opacity(isHovering ? 0.95 : 0.42)
+                .animation(.easeInOut(duration: 0.15), value: isHovering)
             }
         }
         .padding(.horizontal, 12)

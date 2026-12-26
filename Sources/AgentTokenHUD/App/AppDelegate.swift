@@ -4,12 +4,15 @@ import Observation
 import SwiftUI
 
 @MainActor
-public final class AppDelegate: NSObject, NSApplicationDelegate {
+public final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private let store: UsageStore
     private var statusItem: NSStatusItem!
     private var popover: NSPopover!
     private var hudPanel: FloatingHUDPanel!
     private var settingsWindow: NSWindow?
+    private var globalClickMonitor: Any?
+    private var localKeyMonitor: Any?
+    private var resignActiveObserver: NSObjectProtocol?
 
     public init(store: UsageStore) {
         self.store = store
@@ -32,12 +35,27 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             self?.openSettingsWindow()
         }
 
+        resignActiveObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didResignActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.closePopover()
+            }
+        }
+
         store.start()
         observeMenuBarChanges()
         observeHUDLayoutChanges()
     }
 
     public func applicationWillTerminate(_ notification: Notification) {
+        stopPopoverDismissMonitors()
+        if let resignActiveObserver {
+            NotificationCenter.default.removeObserver(resignActiveObserver)
+            self.resignActiveObserver = nil
+        }
         store.stop()
     }
 
@@ -60,6 +78,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         popover.behavior = .transient
         popover.animates = true
         popover.contentSize = size
+        popover.delegate = self
 
         let hostingController = NSHostingController(rootView: MenuBarPopoverView(store: store))
         // Prevent macOS 26/27 ScrollView + swipeActionsContainer from expanding NSPopover past fixed height
@@ -138,10 +157,54 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func togglePopover(_ sender: NSStatusBarButton) {
         if popover.isShown {
-            popover.performClose(sender)
+            closePopover()
         } else {
+            NSApp.activate()
             popover.show(relativeTo: sender.bounds, of: sender, preferredEdge: .minY)
             popover.contentViewController?.view.window?.makeKey()
+            startPopoverDismissMonitors()
+        }
+    }
+
+    private func closePopover() {
+        stopPopoverDismissMonitors()
+        if popover.isShown {
+            popover.performClose(nil)
+        }
+    }
+
+    public func popoverDidClose(_ notification: Notification) {
+        stopPopoverDismissMonitors()
+    }
+
+    private func startPopoverDismissMonitors() {
+        stopPopoverDismissMonitors()
+
+        // Reliable outside-click dismissal for LSUIElement apps (including Bartender/Ice collapsed status items)
+        globalClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.closePopover()
+            }
+        }
+
+        // Dismiss on Escape key while popover is open
+        localKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            if event.keyCode == 53 { // Escape
+                self?.closePopover()
+                return nil
+            }
+            return event
+        }
+    }
+
+    private func stopPopoverDismissMonitors() {
+        if let globalClickMonitor {
+            NSEvent.removeMonitor(globalClickMonitor)
+            self.globalClickMonitor = nil
+        }
+        if let localKeyMonitor {
+            NSEvent.removeMonitor(localKeyMonitor)
+            self.localKeyMonitor = nil
         }
     }
 

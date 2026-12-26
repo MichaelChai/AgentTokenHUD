@@ -76,7 +76,8 @@ cat > "${APP_BUNDLE}/Contents/Info.plist" <<EOF
 </plist>
 EOF
 
-echo "==> Ad-hoc signing ${APP_BUNDLE} (open-source free distribution)..."
+echo "==> Cleaning extended attributes and ad-hoc signing ${APP_BUNDLE} (open-source free distribution)..."
+xattr -cr "${APP_BUNDLE}"
 codesign --force --deep --sign - "${APP_BUNDLE}"
 codesign --verify --deep --strict "${APP_BUNDLE}"
 
