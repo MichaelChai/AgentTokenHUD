@@ -64,17 +64,6 @@ swift run AgentTokenHUD --snapshot
 open dist/AgentTokenHUD.app
 ```
 
-## GitHub Actions 自动发版
-
-仓库已内置 [`.github/workflows/release.yml`](.github/workflows/release.yml)，当你推送任意 `v*` 标签（例如 `v1.0.0`）时，GitHub Actions 会自动在 Apple Silicon (`macos-15`) Runner 上运行测试、打包 `.dmg` / `.zip` / `SHA256SUMS.txt` 并发布到 GitHub Releases：
-
-```bash
-git tag v1.0.0
-git push origin v1.0.0
-```
-
-也可以在 GitHub 仓库的 **Actions → Release macOS App → Run workflow** 中手动触发指定版本发版。
-
 ## 项目结构
 
 ```text
