@@ -99,9 +99,6 @@ public enum PricingTable {
 
     public static func defaultContextLimit(for modelName: String, agent: AgentKind) -> Int {
         let m = modelName.lowercased()
-        if m.contains("gemini") || m.contains("neon") || m.contains("carbon") || m.contains("hydrogen") {
-            return 1_000_000
-        }
         if m.contains("claude") || m.contains("sonnet") || m.contains("opus") || m.contains("haiku") {
             return 200_000
         }
@@ -111,8 +108,15 @@ public enum PricingTable {
         if m.contains("gpt") || m.contains("codex") {
             return 258_400
         }
+        // In Google Antigravity, Gemini 4 models (Neon / Carbon / Hydrogen) are capped at 512K context.
+        if agent == .antigravity || m.contains("neon") || m.contains("carbon") || m.contains("hydrogen") {
+            return 512_000
+        }
+        if m.contains("gemini") {
+            return 1_000_000
+        }
         switch agent {
-        case .antigravity: return 1_000_000
+        case .antigravity: return 512_000
         case .codex: return 258_400
         case .grokBuild: return 200_000
         }

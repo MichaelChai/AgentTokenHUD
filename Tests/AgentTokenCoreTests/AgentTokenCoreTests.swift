@@ -28,6 +28,7 @@ struct AntigravityProviderTests {
         #expect(session.tokens.reasoning == nil)
         #expect(session.tokens.totalInput == 23644 + 6744 + 30000 + 23645)
         #expect(session.contextUsedTokens == 30389)
+        #expect(session.contextWindowLimit == 512_000)
 
         let latestSpeed = try #require(session.latestTokensPerSec)
         #expect(abs(latestSpeed - (947.0 / 15.0)) < 0.1)
