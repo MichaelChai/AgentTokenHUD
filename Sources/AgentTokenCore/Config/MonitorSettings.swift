@@ -7,6 +7,10 @@ public struct MonitorSettings: Codable, Sendable, Equatable {
     public var hudClickThrough: Bool
     public var menuBarMetricMode: MenuBarMetricMode
     public var showSubagentsByDefault: Bool
+    /// Preferred display order of Agent cards (supports macOS 27 drag-to-reorder).
+    public var agentOrder: [AgentKind]
+    /// Optional conversation ID pinned to the Floating HUD via swipe action.
+    public var pinnedSessionId: String?
 
     // Polling & Alerts
     public var refreshIntervalSeconds: Double
@@ -42,6 +46,8 @@ public struct MonitorSettings: Codable, Sendable, Equatable {
         hudClickThrough: Bool = false,
         menuBarMetricMode: MenuBarMetricMode = .autoActive,
         showSubagentsByDefault: Bool = false,
+        agentOrder: [AgentKind] = [.antigravity, .codex, .grokBuild],
+        pinnedSessionId: String? = nil,
         refreshIntervalSeconds: Double = 5.0,
         enableQuotaAlerts: Bool = true,
         alertThresholdPercent: Double = 85.0,
@@ -66,6 +72,8 @@ public struct MonitorSettings: Codable, Sendable, Equatable {
         self.hudClickThrough = hudClickThrough
         self.menuBarMetricMode = menuBarMetricMode
         self.showSubagentsByDefault = showSubagentsByDefault
+        self.agentOrder = agentOrder
+        self.pinnedSessionId = pinnedSessionId
         self.refreshIntervalSeconds = refreshIntervalSeconds
         self.enableQuotaAlerts = enableQuotaAlerts
         self.alertThresholdPercent = alertThresholdPercent

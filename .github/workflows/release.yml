@@ -17,7 +17,7 @@ permissions:
 jobs:
   build-and-release:
     name: Build & Publish macOS (Apple Silicon)
-    runs-on: macos-15
+    runs-on: macos-26
 
     steps:
       - name: Checkout repository
@@ -60,7 +60,7 @@ jobs:
           - **校验文件**：`SHA256SUMS.txt`
 
           ### 系统要求
-          - macOS 14.0+（Apple Silicon / M 系列芯片）
+          - macOS 26.0+（Apple Silicon / M 系列芯片）
 
           ### 首次打开说明（开源免费自签名版本）
           本应用为开源免费自签名版本，未经过付费 Apple 公证，首次打开时如遇 macOS Gatekeeper 拦截，任选以下方式放行（仅首次需要）：

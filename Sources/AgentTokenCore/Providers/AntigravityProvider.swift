@@ -200,46 +200,72 @@ public actor AntigravityProvider: AgentProvider {
         var firstUserTitle: String?
 
         for line in content.split(separator: "\n", omittingEmptySubsequences: true) {
-            guard let data = line.data(using: .utf8),
-                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            // Fast path: check only the UTF-8 header prefix (~320 bytes) to avoid O(N) Unicode grapheme
+            // scans over multi-hundred-KB tool outputs.
+            let head = String(decoding: line.utf8.prefix(320), as: UTF8.self)
+            let isImportant = head.utf8.containsASCII("PLANNER_RESPONSE")
+                || head.utf8.containsASCII("CHECKPOINT")
+                || (firstUserTitle == nil && head.utf8.containsASCII("USER_INPUT"))
+                || (line.utf8.count < 4096 && line.utf8.containsASCII("Created the following subagent"))
+
+            if !isImportant {
+                let ts = DateParsing.extractJSONDateField("created_at", from: head[...])
+                steps.append(RawStep(
+                    stepIndex: steps.count,
+                    type: "OTHER",
+                    status: "DONE",
+                    createdAt: ts,
+                    model: nil,
+                    inputTokens: 0,
+                    cacheReadTokens: 0,
+                    outputTokens: 0,
+                    textContent: nil
+                ))
                 continue
             }
 
-            let stepIndex = (obj["step_index"] as? Int) ?? steps.count
-            let type = (obj["type"] as? String) ?? ""
-            let status = (obj["status"] as? String) ?? ""
-            let createdAt = DateParsing.parseISO8601(obj["created_at"] as? String)
-            let model = obj["model"] as? String
-            let inputTokens = (obj["input_tokens"] as? Int) ?? 0
-            let cacheRead = (obj["cache_read_tokens"] as? Int) ?? 0
-            let outputTokens = (obj["output_tokens"] as? Int) ?? 0
-            let text = obj["content"] as? String
-
-            if type == "USER_INPUT", firstUserTitle == nil, let text {
-                if text.contains("<USER_REQUEST>") {
-                    hasUserRequestTag = true
+            autoreleasepool {
+                guard let data = line.data(using: .utf8),
+                      let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                    return
                 }
-                firstUserTitle = extractAntigravityTitle(from: text)
-            }
 
-            // Detect spawned subagent conversation IDs from tool responses
-            if let text, text.contains("conversationId"), text.contains("Created the following subagent") {
-                for id in extractConversationIds(from: text) {
-                    spawnedSubagents.insert(id)
+                let stepIndex = (obj["step_index"] as? Int) ?? steps.count
+                let type = (obj["type"] as? String) ?? ""
+                let status = (obj["status"] as? String) ?? ""
+                let createdAt = DateParsing.parseISO8601(obj["created_at"] as? String)
+                let model = obj["model"] as? String
+                let inputTokens = (obj["input_tokens"] as? Int) ?? 0
+                let cacheRead = (obj["cache_read_tokens"] as? Int) ?? 0
+                let outputTokens = (obj["output_tokens"] as? Int) ?? 0
+                let text = obj["content"] as? String
+
+                if type == "USER_INPUT", firstUserTitle == nil, let text {
+                    if text.contains("<USER_REQUEST>") {
+                        hasUserRequestTag = true
+                    }
+                    firstUserTitle = extractAntigravityTitle(from: text)
                 }
-            }
 
-            steps.append(RawStep(
-                stepIndex: stepIndex,
-                type: type,
-                status: status,
-                createdAt: createdAt,
-                model: model,
-                inputTokens: inputTokens,
-                cacheReadTokens: cacheRead,
-                outputTokens: outputTokens,
-                textContent: text
-            ))
+                // Detect spawned subagent conversation IDs from tool responses
+                if let text, text.contains("conversationId"), text.contains("Created the following subagent") {
+                    for id in extractConversationIds(from: text) {
+                        spawnedSubagents.insert(id)
+                    }
+                }
+
+                steps.append(RawStep(
+                    stepIndex: stepIndex,
+                    type: type,
+                    status: status,
+                    createdAt: createdAt,
+                    model: model,
+                    inputTokens: inputTokens,
+                    cacheReadTokens: cacheRead,
+                    outputTokens: outputTokens,
+                    textContent: nil
+                ))
+            }
         }
 
         var turns: [TurnUsageEvent] = []

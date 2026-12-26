@@ -1,4 +1,5 @@
 import AgentTokenCore
+import AppIntents
 import AppKit
 import Foundation
 
@@ -12,8 +13,12 @@ enum AgentTokenHUDMain {
         }
 
         MainActor.assumeIsolated {
+            let store = UsageStore()
+            // Register @Dependency at the earliest point on every launch (including headless App Intent runs).
+            AppDependencyManager.shared.add(dependency: store)
+
             let app = NSApplication.shared
-            let delegate = AppDelegate()
+            let delegate = AppDelegate(store: store)
             app.delegate = delegate
             app.run()
         }

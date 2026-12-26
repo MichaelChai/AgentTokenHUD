@@ -5,32 +5,99 @@ import Observation
 import ServiceManagement
 import UserNotifications
 
+public struct LowestQuotaSummary: Equatable, Sendable {
+    public let agent: AgentKind
+    public let windowType: QuotaWindowType
+    public let remainingPercent: Double
+
+    public init(agent: AgentKind, windowType: QuotaWindowType, remainingPercent: Double) {
+        self.agent = agent
+        self.windowType = windowType
+        self.remainingPercent = remainingPercent
+    }
+}
+
 @MainActor
 @Observable
 public final class UsageStore {
-    public var snapshot: MonitorSnapshot = .empty
-    public var settings: MonitorSettings
+    // MARK: - Narrow, Equatable Cached Properties (per-property SwiftUI observation)
+
+    public private(set) var agents: [AgentSnapshot] = []
+    public private(set) var dailySeries: [DailyUsagePoint] = []
+    public private(set) var visibleSessions: [ConversationSession] = []
+    public private(set) var topActiveSessions: [ConversationSession] = []
+    public private(set) var primaryHUDSession: ConversationSession?
+    public private(set) var lowestQuota: LowestQuotaSummary?
+
+    public private(set) var todayTotalTokens: Int = 0
+    public private(set) var todayTotalCostUSD: Double = 0
+    public private(set) var todayCacheHitRate: Double = 0
+    public private(set) var monthTotalTokens: Int = 0
+    public private(set) var monthTotalCostUSD: Double = 0
+    public private(set) var lastUpdatedAt: Date = Date()
+    public private(set) var menuBarCompactTitle: String = "HUD"
+
+    // MARK: - Granular UI Settings (tracked individually so toggling one won't invalidate unrelated views)
+
+    public private(set) var showFloatingHUD: Bool
+    public private(set) var hudDisplayMode: HUDDisplayMode
+    public private(set) var hudClickThrough: Bool
+    public private(set) var pinnedSessionId: String?
+
     public var isRefreshing: Bool = false
 
-    // Popover Conversation Filters
-    public var selectedAgent: AgentKind? = nil // nil = All
-    public var timeFilter: ConversationTimeFilter = .recentActive
-    public var showSubagents: Bool
+    // MARK: - Popover Conversation Filters
+
+    public var selectedAgent: AgentKind? = nil {
+        didSet {
+            if selectedAgent != oldValue { recomputeSessionCaches() }
+        }
+    }
+
+    public var timeFilter: ConversationTimeFilter = .recentActive {
+        didSet {
+            if timeFilter != oldValue { recomputeSessionCaches() }
+        }
+    }
+
+    public var showSubagents: Bool {
+        didSet {
+            if showSubagents != oldValue { recomputeSessionCaches() }
+        }
+    }
+
     public var expandedSessionId: String? = nil
 
-    // Callbacks wired by AppDelegate
-    public var onSettingsChanged: ((MonitorSettings) -> Void)?
-    public var onOpenSettingsRequested: (() -> Void)?
+    // Persisted full settings struct (kept in sync with granular properties above)
+    public private(set) var settings: MonitorSettings
 
-    private let engine: MonitorEngine
-    private var alertedQuotaKeys: Set<String> = []
-    private var wakeObserver: NSObjectProtocol?
+    // Callbacks wired by AppDelegate
+    @ObservationIgnored public var onSettingsChanged: ((MonitorSettings) -> Void)?
+    @ObservationIgnored public var onOpenSettingsRequested: (() -> Void)?
+
+    @ObservationIgnored private var rawSnapshot: MonitorSnapshot = .empty
+    @ObservationIgnored private let engine: MonitorEngine
+    @ObservationIgnored private var alertedQuotaKeys: Set<String> = []
+    @ObservationIgnored private var wakeObserver: NSObjectProtocol?
 
     public init(settings: MonitorSettings = .load()) {
         self.settings = settings
+        self.showFloatingHUD = settings.showFloatingHUD
+        self.hudDisplayMode = settings.hudDisplayMode
+        self.hudClickThrough = settings.hudClickThrough
+        self.pinnedSessionId = settings.pinnedSessionId
         self.showSubagents = settings.showSubagentsByDefault
         self.engine = MonitorEngine(settings: settings)
     }
+
+    // MARK: - KeyPath Subscript for Closure-Free SwiftUI Bindings
+
+    public subscript<T>(setting keyPath: WritableKeyPath<MonitorSettings, T>) -> T {
+        get { settings[keyPath: keyPath] }
+        set { updateSettings { $0[keyPath: keyPath] = newValue } }
+    }
+
+    // MARK: - Lifecycle
 
     public func start() {
         Task { [weak self] in
@@ -73,19 +140,51 @@ public final class UsageStore {
         }
     }
 
+    @discardableResult
+    public func refreshAndReturnSnapshot() async -> MonitorSnapshot {
+        let snap = await engine.refreshNow()
+        applySnapshot(snap)
+        return snap
+    }
+
+    // MARK: - Settings Mutations
+
     public func updateSettings(_ mutate: (inout MonitorSettings) -> Void) {
         var copy = settings
         mutate(&copy)
+        guard copy != settings else { return }
         settings = copy
+        syncGranularSettings(from: copy)
         copy.save()
+        recomputeSessionCaches()
+        recomputeMenuBarTitle()
         onSettingsChanged?(copy)
         Task { [engine] in
             await engine.updateSettings(copy)
         }
     }
 
+    private func syncGranularSettings(from newSettings: MonitorSettings) {
+        if showFloatingHUD != newSettings.showFloatingHUD {
+            showFloatingHUD = newSettings.showFloatingHUD
+        }
+        if hudDisplayMode != newSettings.hudDisplayMode {
+            hudDisplayMode = newSettings.hudDisplayMode
+        }
+        if hudClickThrough != newSettings.hudClickThrough {
+            hudClickThrough = newSettings.hudClickThrough
+        }
+        if pinnedSessionId != newSettings.pinnedSessionId {
+            pinnedSessionId = newSettings.pinnedSessionId
+        }
+    }
+
     public func toggleFloatingHUD() {
         updateSettings { $0.showFloatingHUD.toggle() }
+    }
+
+    public func setFloatingHUDVisible(_ visible: Bool) {
+        updateSettings { $0.showFloatingHUD = visible }
     }
 
     public func toggleHUDMode() {
@@ -94,71 +193,49 @@ public final class UsageStore {
         }
     }
 
+    public func setHUDMode(_ mode: HUDDisplayMode) {
+        updateSettings { $0.hudDisplayMode = mode }
+    }
+
     public func toggleHUDClickThrough() {
         updateSettings { $0.hudClickThrough.toggle() }
     }
 
-    // MARK: - Filtered Conversations
-
-    public var filteredSessions: [ConversationSession] {
-        let now = snapshot.generatedAt
-        let cal = Calendar.current
-        let startOfToday = cal.startOfDay(for: now)
-        let cutoff24h = now.addingTimeInterval(-24 * 3600)
-        let cutoffWeek = now.addingTimeInterval(-7 * 86400)
-        let cutoffMonth = cal.date(byAdding: .day, value: -30, to: now) ?? now.addingTimeInterval(-30 * 86400)
-
-        var list = snapshot.allSessionsSorted
-
-        if let selectedAgent {
-            list = list.filter { $0.agent == selectedAgent }
+    public func setAgentOrder(_ newOrder: [AgentKind]) {
+        guard !newOrder.isEmpty else { return }
+        // Immediately reorder visible cards for crisp drag-and-drop animation
+        var reordered = agents
+        reordered.sort { a, b in
+            (newOrder.firstIndex(of: a.agent) ?? 99) < (newOrder.firstIndex(of: b.agent) ?? 99)
         }
-        if !showSubagents {
-            list = list.filter { !$0.isSubagent }
+        if reordered != agents {
+            agents = reordered
         }
+        updateSettings { $0.agentOrder = newOrder }
+    }
 
-        switch timeFilter {
-        case .recentActive:
-            let recent = list.filter { $0.lastActivityAt >= cutoff24h }
-            return Array((recent.isEmpty ? list : recent).prefix(12))
-        case .today:
-            return list.filter { $0.lastActivityAt >= startOfToday }
-        case .thisWeek:
-            return list.filter { $0.lastActivityAt >= cutoffWeek }
-        case .thisMonth:
-            return list.filter { $0.lastActivityAt >= cutoffMonth }
-        case .all:
-            return Array(list.prefix(80))
+    public func togglePinSession(_ sessionId: String) {
+        updateSettings {
+            $0.pinnedSessionId = ($0.pinnedSessionId == sessionId) ? nil : sessionId
         }
     }
 
-    // MARK: - Menu Bar Compact Text
-
-    public var menuBarCompactTitle: String {
-        switch settings.menuBarMetricMode {
-        case .iconOnly:
-            return ""
-        case .todayTokens:
-            let total = snapshot.totalTodayTokens.totalTokens
-            return total > 0 ? TokenFormatter.compactTokens(total) : "0"
-        case .lowestQuota:
-            if let (agent, q) = snapshot.lowestQuotaAcrossAgents, let rem = q.remainingPercent {
-                return "\(agent.shortName) \(Int(rem.rounded()))%"
-            }
-            return TokenFormatter.compactTokens(snapshot.totalTodayTokens.totalTokens)
-        case .autoActive:
-            if let active = snapshot.allSessionsSorted.first(where: { $0.isActive }) {
-                if let tps = active.displayTokensPerSec {
-                    return "\(active.agent.shortName) \(Int(tps.rounded()))t/s"
-                }
-                return "\(active.agent.shortName) \(TokenFormatter.compactTokens(active.tokens.totalTokens))"
-            }
-            if let (agent, q) = snapshot.lowestQuotaAcrossAgents, let rem = q.remainingPercent {
-                return "\(agent.shortName) \(Int(rem.rounded()))%"
-            }
-            let today = snapshot.totalTodayTokens.totalTokens
-            return today > 0 ? TokenFormatter.compactTokens(today) : "HUD"
+    public func copySessionSummary(_ session: ConversationSession) {
+        var lines = [
+            "[\(session.agent.displayName)] \(session.title)",
+            "模型: \(session.modelName)",
+            "总 Token: \(TokenFormatter.compactTokens(session.tokens.totalTokens)) (新增 \(TokenFormatter.compactTokens(session.tokens.uncachedInput)) / 缓存 \(TokenFormatter.compactTokens(session.tokens.cacheRead)) / 输出 \(TokenFormatter.compactTokens(session.tokens.output)))"
+        ]
+        if let reas = session.tokens.reasoning {
+            lines.append("独立思考 Token: \(TokenFormatter.compactTokens(reas))")
         }
+        if let tps = session.displayTokensPerSec {
+            lines.append("生成速率: \(TokenFormatter.speed(tps))")
+        }
+        lines.append("估算费用: \(TokenFormatter.costUSD(session.estimatedCostUSD))")
+
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(lines.joined(separator: "\n"), forType: .string)
     }
 
     // MARK: - Launch at Login (SMAppService)
@@ -177,16 +254,134 @@ public final class UsageStore {
                 try SMAppService.mainApp.unregister()
             }
         } catch {
-            // Silently ignore if app is run outside signed bundle context
+            // Silently ignore outside signed bundle context
         }
     }
 
-    // MARK: - Snapshot Handling & Quota Alerts
+    // MARK: - Snapshot Diffing & Cache Updates
 
     private func applySnapshot(_ newSnapshot: MonitorSnapshot) {
-        self.snapshot = newSnapshot
+        rawSnapshot = newSnapshot
+
+        // Strip volatile `lastSyncedAt` when checking if agent cards visually changed
+        if agents != newSnapshot.agents {
+            agents = newSnapshot.agents
+        }
+        if dailySeries != newSnapshot.dailySeries {
+            dailySeries = newSnapshot.dailySeries
+        }
+
+        let todayTok = newSnapshot.totalTodayTokens
+        if todayTotalTokens != todayTok.totalTokens { todayTotalTokens = todayTok.totalTokens }
+        if todayTotalCostUSD != newSnapshot.totalTodayCostUSD { todayTotalCostUSD = newSnapshot.totalTodayCostUSD }
+        if todayCacheHitRate != todayTok.cacheHitRate { todayCacheHitRate = todayTok.cacheHitRate }
+
+        let monthTok = newSnapshot.totalMonthTokens
+        if monthTotalTokens != monthTok.totalTokens { monthTotalTokens = monthTok.totalTokens }
+        if monthTotalCostUSD != newSnapshot.totalMonthCostUSD { monthTotalCostUSD = newSnapshot.totalMonthCostUSD }
+
+        let newLowest = newSnapshot.lowestQuotaAcrossAgents.flatMap { pair -> LowestQuotaSummary? in
+            guard let rem = pair.1.remainingPercent else { return nil }
+            return LowestQuotaSummary(agent: pair.0, windowType: pair.1.windowType, remainingPercent: rem)
+        }
+        if lowestQuota != newLowest {
+            lowestQuota = newLowest
+        }
+
+        lastUpdatedAt = newSnapshot.generatedAt
+
+        recomputeSessionCaches()
+        recomputeMenuBarTitle()
         checkQuotaAlertsIfNeeded(newSnapshot)
     }
+
+    private func recomputeSessionCaches() {
+        let now = rawSnapshot.generatedAt
+        let cal = Calendar.current
+        let startOfToday = cal.startOfDay(for: now)
+        let cutoff24h = now.addingTimeInterval(-24 * 3600)
+        let cutoffWeek = now.addingTimeInterval(-7 * 86400)
+        let cutoffMonth = cal.date(byAdding: .day, value: -30, to: now) ?? now.addingTimeInterval(-30 * 86400)
+
+        let allSorted = rawSnapshot.allSessionsSorted
+
+        // 1) Popover filtered sessions
+        var list = allSorted
+        if let selectedAgent {
+            list = list.filter { $0.agent == selectedAgent }
+        }
+        if !showSubagents {
+            list = list.filter { !$0.isSubagent }
+        }
+
+        let filtered: [ConversationSession]
+        switch timeFilter {
+        case .recentActive:
+            let recent = list.filter { $0.lastActivityAt >= cutoff24h }
+            filtered = Array((recent.isEmpty ? list : recent).prefix(12))
+        case .today:
+            filtered = list.filter { $0.lastActivityAt >= startOfToday }
+        case .thisWeek:
+            filtered = list.filter { $0.lastActivityAt >= cutoffWeek }
+        case .thisMonth:
+            filtered = list.filter { $0.lastActivityAt >= cutoffMonth }
+        case .all:
+            filtered = Array(list.prefix(80))
+        }
+        if visibleSessions != filtered {
+            visibleSessions = filtered
+        }
+
+        // 2) Floating HUD top 3 & primary session (respecting pinnedSessionId!)
+        var nonSub = allSorted.filter { !$0.isSubagent }
+        if let pinnedId = pinnedSessionId, let idx = nonSub.firstIndex(where: { $0.id == pinnedId }) {
+            let pinned = nonSub.remove(at: idx)
+            nonSub.insert(pinned, at: 0)
+        }
+        let top3 = Array(nonSub.prefix(3))
+        if topActiveSessions != top3 {
+            topActiveSessions = top3
+        }
+
+        let pinnedMatch = pinnedSessionId.flatMap { pid in allSorted.first(where: { $0.id == pid }) }
+        let primary = pinnedMatch ?? rawSnapshot.mostRecentActiveSession
+        if primaryHUDSession != primary {
+            primaryHUDSession = primary
+        }
+    }
+
+    private func recomputeMenuBarTitle() {
+        let newTitle: String
+        switch settings.menuBarMetricMode {
+        case .iconOnly:
+            newTitle = ""
+        case .todayTokens:
+            newTitle = todayTotalTokens > 0 ? TokenFormatter.compactTokens(todayTotalTokens) : "0"
+        case .lowestQuota:
+            if let lowestQuota {
+                newTitle = "\(lowestQuota.agent.shortName) \(Int(lowestQuota.remainingPercent.rounded()))%"
+            } else {
+                newTitle = TokenFormatter.compactTokens(todayTotalTokens)
+            }
+        case .autoActive:
+            if let active = rawSnapshot.allSessionsSorted.first(where: \.isActive) {
+                if let tps = active.displayTokensPerSec {
+                    newTitle = "\(active.agent.shortName) \(Int(tps.rounded()))t/s"
+                } else {
+                    newTitle = "\(active.agent.shortName) \(TokenFormatter.compactTokens(active.tokens.totalTokens))"
+                }
+            } else if let lowestQuota {
+                newTitle = "\(lowestQuota.agent.shortName) \(Int(lowestQuota.remainingPercent.rounded()))%"
+            } else {
+                newTitle = todayTotalTokens > 0 ? TokenFormatter.compactTokens(todayTotalTokens) : "HUD"
+            }
+        }
+        if menuBarCompactTitle != newTitle {
+            menuBarCompactTitle = newTitle
+        }
+    }
+
+    // MARK: - Quota Alerts
 
     private func checkQuotaAlertsIfNeeded(_ snap: MonitorSnapshot) {
         guard settings.enableQuotaAlerts,

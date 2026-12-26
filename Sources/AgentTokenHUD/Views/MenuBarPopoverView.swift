@@ -3,8 +3,10 @@ import AppKit
 import Charts
 import SwiftUI
 
+// MARK: - Top-Level Menu Bar Popover (Thin Composer)
+
 public struct MenuBarPopoverView: View {
-    @Bindable var store: UsageStore
+    let store: UsageStore
 
     public init(store: UsageStore) {
         self.store = store
@@ -12,66 +14,120 @@ public struct MenuBarPopoverView: View {
 
     public var body: some View {
         VStack(spacing: 0) {
-            headerBar
-            Divider()
-
-            ScrollView(.vertical, showsIndicators: true) {
-                VStack(alignment: .leading, spacing: 12) {
-                    summaryBanner
-                    agentQuotaSection
-                    conversationsSection
-                    dailyTrendChartSection
-                }
-                .padding(14)
-            }
+            PopoverHeaderBar(
+                showFloatingHUD: store.showFloatingHUD,
+                hudDisplayMode: store.hudDisplayMode,
+                isRefreshing: store.isRefreshing,
+                onToggleHUD: { store.toggleFloatingHUD() },
+                onToggleHUDMode: { store.toggleHUDMode() },
+                onRefresh: { store.refreshNow() },
+                onOpenSettings: { store.onOpenSettingsRequested?() }
+            )
+            .fixedSize(horizontal: false, vertical: true)
 
             Divider()
-            footerBar
+
+            PopoverScrollBody(store: store)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .layoutPriority(1)
+                .clipped()
+
+            Divider()
+
+            PopoverFooterBar(lastUpdatedAt: store.lastUpdatedAt)
+                .fixedSize(horizontal: false, vertical: true)
         }
-        .frame(width: 468, height: 640)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .clipped()
         .background(.regularMaterial)
     }
+}
 
-    // MARK: - Header
+// MARK: - Scrollable Body (Applies macOS 27 swipeActionsContainer when available)
 
-    private var headerBar: some View {
+private struct PopoverScrollBody: View {
+    let store: UsageStore
+
+    var body: some View {
+        if #available(macOS 27, *) {
+            scrollContent
+                .swipeActionsContainer()
+        } else {
+            scrollContent
+        }
+    }
+
+    private var scrollContent: some View {
+        ScrollView(.vertical, showsIndicators: true) {
+            VStack(alignment: .leading, spacing: 12) {
+                SummaryBannerView(
+                    todayTokens: store.todayTotalTokens,
+                    todayCostUSD: store.todayTotalCostUSD,
+                    todayCacheHitRate: store.todayCacheHitRate,
+                    monthTokens: store.monthTotalTokens,
+                    monthCostUSD: store.monthTotalCostUSD
+                )
+
+                AgentQuotasSectionView(
+                    agents: store.agents,
+                    onReorderAgents: { store.setAgentOrder($0) }
+                )
+
+                ConversationsSectionView(store: store)
+
+                DailyTrendChartSection(points: store.dailySeries)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(14)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
+// MARK: - Header Bar
+
+private struct PopoverHeaderBar: View {
+    let showFloatingHUD: Bool
+    let hudDisplayMode: HUDDisplayMode
+    let isRefreshing: Bool
+    let onToggleHUD: () -> Void
+    let onToggleHUDMode: () -> Void
+    let onRefresh: () -> Void
+    let onOpenSettings: () -> Void
+
+    var body: some View {
         HStack(spacing: 10) {
             HStack(spacing: 6) {
                 Image(systemName: "gauge.with.dots.needle.67percent")
-                    .font(.system(size: 14, weight: .semibold))
+                    .font(.subheadline.weight(.semibold))
                     .foregroundStyle(.tint)
                 Text("AgentTokenHUD")
-                    .font(.system(size: 13.5, weight: .semibold))
+                    .font(.headline)
             }
 
             Spacer()
 
-            // Prominent Floating HUD Show/Hide toggle
-            Button {
-                store.toggleFloatingHUD()
-            } label: {
+            Button(action: onToggleHUD) {
                 HStack(spacing: 4) {
-                    Image(systemName: store.settings.showFloatingHUD ? "pip.fill" : "pip")
-                        .font(.system(size: 11))
-                    Text(store.settings.showFloatingHUD ? "隐藏悬浮窗" : "显示悬浮窗")
-                        .font(.system(size: 11, weight: .medium))
+                    Image(systemName: showFloatingHUD ? "pip.fill" : "pip")
+                        .font(.caption)
+                    Text(showFloatingHUD ? "隐藏悬浮窗" : "显示悬浮窗")
+                        .font(.caption.weight(.medium))
                 }
                 .padding(.horizontal, 8)
                 .padding(.vertical, 4)
                 .background(
-                    store.settings.showFloatingHUD ? Color.accentColor.opacity(0.16) : Color.primary.opacity(0.06),
+                    showFloatingHUD ? Color.accentColor.opacity(0.16) : Color.primary.opacity(0.06),
                     in: Capsule()
                 )
             }
             .buttonStyle(.plain)
             .help("随时切换桌面悬浮窗显示/隐藏")
 
-            if store.settings.showFloatingHUD {
-                Button {
-                    store.toggleHUDMode()
-                } label: {
-                    Image(systemName: store.settings.hudDisplayMode == .pill ? "rectangle.expand.vertical" : "rectangle.compress.vertical")
-                        .font(.system(size: 11.5))
+            if showFloatingHUD {
+                Button(action: onToggleHUDMode) {
+                    Image(systemName: hudDisplayMode == .pill ? "rectangle.expand.vertical" : "rectangle.compress.vertical")
+                        .font(.caption)
                         .padding(5)
                         .background(Color.primary.opacity(0.06), in: Circle())
                 }
@@ -79,24 +135,23 @@ public struct MenuBarPopoverView: View {
                 .help("切换悬浮窗形态：胶囊条 / 迷你卡片")
             }
 
-            Button {
-                store.refreshNow()
-            } label: {
+            Button(action: onRefresh) {
                 Image(systemName: "arrow.clockwise")
-                    .font(.system(size: 11.5))
-                    .rotationEffect(.degrees(store.isRefreshing ? 360 : 0))
-                    .animation(store.isRefreshing ? .linear(duration: 0.8).repeatForever(autoreverses: false) : .default, value: store.isRefreshing)
+                    .font(.caption)
+                    .rotationEffect(.degrees(isRefreshing ? 360 : 0))
+                    .animation(
+                        isRefreshing ? .linear(duration: 0.8).repeatForever(autoreverses: false) : .default,
+                        value: isRefreshing
+                    )
                     .padding(5)
                     .background(Color.primary.opacity(0.06), in: Circle())
             }
             .buttonStyle(.plain)
             .help("立即刷新")
 
-            Button {
-                store.onOpenSettingsRequested?()
-            } label: {
+            Button(action: onOpenSettings) {
                 Image(systemName: "gearshape")
-                    .font(.system(size: 11.5))
+                    .font(.caption)
                     .padding(5)
                     .background(Color.primary.opacity(0.06), in: Circle())
             }
@@ -106,63 +161,136 @@ public struct MenuBarPopoverView: View {
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
     }
+}
 
-    // MARK: - Top Summary Banner
+// MARK: - Summary Banner
 
-    private var summaryBanner: some View {
+private struct SummaryBannerView: View {
+    let todayTokens: Int
+    let todayCostUSD: Double
+    let todayCacheHitRate: Double
+    let monthTokens: Int
+    let monthCostUSD: Double
+
+    var body: some View {
         HStack(spacing: 10) {
-            metricTile(
+            SummaryMetricTile(
                 title: "今日总消耗",
-                value: TokenFormatter.compactTokens(store.snapshot.totalTodayTokens.totalTokens),
-                sub: "≈ \(TokenFormatter.costUSD(store.snapshot.totalTodayCostUSD)) · 缓存 \(TokenFormatter.percent(store.snapshot.totalTodayTokens.cacheHitRate * 100))"
+                tokens: todayTokens,
+                costUSD: todayCostUSD,
+                cacheHitRate: todayCacheHitRate
             )
-            metricTile(
+            SummaryMetricTile(
                 title: "本月总消耗",
-                value: TokenFormatter.compactTokens(store.snapshot.totalMonthTokens.totalTokens),
-                sub: "≈ \(TokenFormatter.costUSD(store.snapshot.totalMonthCostUSD))"
+                tokens: monthTokens,
+                costUSD: monthCostUSD,
+                cacheHitRate: nil
             )
         }
     }
+}
 
-    private func metricTile(title: String, value: String, sub: String) -> some View {
+private struct SummaryMetricTile: View {
+    let title: LocalizedStringKey
+    let tokens: Int
+    let costUSD: Double
+    let cacheHitRate: Double?
+
+    var body: some View {
         VStack(alignment: .leading, spacing: 3) {
             Text(title)
-                .font(.system(size: 10.5))
+                .font(.caption2)
                 .foregroundStyle(.secondary)
-            Text(value)
-                .font(.system(size: 17, weight: .bold, design: .monospaced))
-            Text(sub)
-                .font(.system(size: 10, design: .monospaced))
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
+
+            Text(TokenFormatter.compactTokens(tokens))
+                .font(.title3.bold().monospacedDigit())
+
+            HStack(spacing: 4) {
+                Text("≈")
+                Text(costUSD, format: .currency(code: "USD"))
+                if let cacheHitRate {
+                    Text("· 缓存 \(TokenFormatter.percent(cacheHitRate * 100))")
+                }
+            }
+            .font(.caption2.monospacedDigit())
+            .foregroundStyle(.secondary)
+            .lineLimit(1)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(10)
         .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 10))
     }
+}
 
-    // MARK: - Agent Quota Cards
+// MARK: - Agent Quotas Section (with macOS 27 Drag-to-Reorder)
 
-    private var agentQuotaSection: some View {
+private struct AgentQuotasSectionView: View {
+    let agents: [AgentSnapshot]
+    let onReorderAgents: ([AgentKind]) -> Void
+
+    var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("各 Agent 额度与状态")
-                .font(.system(size: 11.5, weight: .semibold))
-                .foregroundStyle(.secondary)
+            HStack {
+                Text("各 Agent 额度与状态")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
 
-            ForEach(store.snapshot.agents) { agentSnap in
-                agentQuotaCard(agentSnap)
+                Spacer()
+
+                if #available(macOS 27, *) {
+                    Text("支持拖拽排序")
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                }
+            }
+
+            if #available(macOS 27, *) {
+                VStack(spacing: 8) {
+                    ForEach(agents) { agentSnap in
+                        AgentQuotaCardView(snapshot: agentSnap)
+                    }
+                    .reorderable()
+                }
+                .reorderContainer(for: AgentSnapshot.self) { difference in
+                    var ids = agents.map(\.agent)
+                    let moving = Set(difference.sources)
+                    var extracted: [AgentKind] = []
+                    ids.removeAll { kind in
+                        guard moving.contains(kind) else { return false }
+                        extracted.append(kind)
+                        return true
+                    }
+                    switch difference.destination.position {
+                    case .before(let targetId):
+                        let idx = ids.firstIndex(of: targetId) ?? ids.endIndex
+                        ids.insert(contentsOf: extracted, at: idx)
+                    case .end:
+                        ids.append(contentsOf: extracted)
+                    }
+                    onReorderAgents(ids)
+                }
+            } else {
+                VStack(spacing: 8) {
+                    ForEach(agents) { agentSnap in
+                        AgentQuotaCardView(snapshot: agentSnap)
+                    }
+                }
             }
         }
     }
+}
 
-    private func agentQuotaCard(_ snap: AgentSnapshot) -> some View {
+private struct AgentQuotaCardView: View {
+    let snapshot: AgentSnapshot
+
+    var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
-                AgentPillBadge(agent: snap.agent)
+                AgentPillBadge(agent: snapshot.agent)
 
-                if let plan = snap.planLabel, !plan.isEmpty {
+                if let plan = snapshot.planLabel, !plan.isEmpty {
                     Text(plan)
-                        .font(.system(size: 10, weight: .medium))
+                        .font(.caption2.weight(.medium))
                         .foregroundStyle(.secondary)
                         .padding(.horizontal, 5)
                         .padding(.vertical, 1.5)
@@ -171,34 +299,34 @@ public struct MenuBarPopoverView: View {
 
                 Spacer()
 
-                if let tps = snap.activeTokensPerSec {
+                if let tps = snapshot.activeTokensPerSec {
                     HStack(spacing: 3) {
                         Image(systemName: "bolt.fill")
-                            .font(.system(size: 9))
+                            .font(.caption2)
                         Text(TokenFormatter.speed(tps))
-                            .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                            .font(.caption2.weight(.semibold).monospacedDigit())
                     }
-                    .foregroundStyle(snap.agent.accentColor)
+                    .foregroundStyle(snapshot.agent.accentColor)
                 }
 
-                if let url = snap.agent.dashboardURL {
+                if let url = snapshot.agent.dashboardURL {
                     Button {
                         NSWorkspace.shared.open(url)
                     } label: {
                         Image(systemName: "arrow.up.right.square")
-                            .font(.system(size: 11))
+                            .font(.caption)
                             .foregroundStyle(.secondary)
                     }
                     .buttonStyle(.plain)
                     .help("在浏览器打开官方用量页面")
                 }
 
-                if snap.agent == .grokBuild, let legacyURL = snap.agent.legacyDashboardURL {
+                if snapshot.agent == .grokBuild, let legacyURL = snapshot.agent.legacyDashboardURL {
                     Button {
                         NSWorkspace.shared.open(legacyURL)
                     } label: {
                         Text("Cursor")
-                            .font(.system(size: 9.5, weight: .medium))
+                            .font(.caption2.weight(.medium))
                             .foregroundStyle(.secondary)
                             .padding(.horizontal, 5)
                             .padding(.vertical, 1.5)
@@ -209,20 +337,20 @@ public struct MenuBarPopoverView: View {
                 }
             }
 
-            if !snap.isDetected {
-                Text(snap.statusNote ?? "未检测到本地数据")
-                    .font(.system(size: 11))
+            if !snapshot.isDetected {
+                Text(snapshot.statusNote ?? "未检测到本地数据")
+                    .font(.caption)
                     .foregroundStyle(.secondary)
             } else {
                 VStack(spacing: 7) {
-                    ForEach(snap.quotas) { q in
-                        QuotaBarRow(quota: q, agentColor: snap.agent.accentColor)
+                    ForEach(snapshot.quotas) { q in
+                        QuotaBarRow(quota: q, agentColor: snapshot.agent.accentColor)
                     }
                 }
 
-                if let note = snap.statusNote, !note.isEmpty {
+                if let note = snapshot.statusNote, !note.isEmpty {
                     Text(note)
-                        .font(.system(size: 9.5))
+                        .font(.caption2)
                         .foregroundStyle(.tertiary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
@@ -232,61 +360,49 @@ public struct MenuBarPopoverView: View {
         .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 10))
         .overlay(
             RoundedRectangle(cornerRadius: 10)
-                .strokeBorder(snap.agent.accentColor.opacity(0.18), lineWidth: 0.75)
+                .strokeBorder(snapshot.agent.accentColor.opacity(0.18), lineWidth: 0.75)
         )
     }
+}
 
-    // MARK: - Conversations List & Filter
+// MARK: - Conversations Section & Rows (with macOS 27 Swipe Actions)
 
-    private var conversationsSection: some View {
+private struct ConversationsSectionView: View {
+    @Bindable var store: UsageStore
+
+    var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
                 Text("对话消耗明细")
-                    .font(.system(size: 11.5, weight: .semibold))
+                    .font(.caption.weight(.semibold))
                     .foregroundStyle(.secondary)
+
+                if #available(macOS 27, *) {
+                    Text("左/右滑可固定或复制")
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                }
 
                 Spacer()
 
                 Toggle("含子 Agent", isOn: $store.showSubagents)
                     .toggleStyle(.checkbox)
-                    .font(.system(size: 10.5))
+                    .font(.caption2)
                     .foregroundStyle(.secondary)
             }
 
-            // Time filter pills (defaults to 最近活跃)
-            HStack(spacing: 4) {
-                ForEach(ConversationTimeFilter.allCases) { f in
-                    Button {
-                        store.timeFilter = f
-                    } label: {
-                        Text(f.label)
-                            .font(.system(size: 10.5, weight: store.timeFilter == f ? .semibold : .regular))
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 3.5)
-                            .background(
-                                store.timeFilter == f ? Color.accentColor.opacity(0.18) : Color.primary.opacity(0.05),
-                                in: Capsule()
-                            )
-                            .foregroundStyle(store.timeFilter == f ? Color.accentColor : .secondary)
-                    }
-                    .buttonStyle(.plain)
-                }
-                Spacer()
+            TimeFilterBarView(selectedFilter: store.timeFilter) { newFilter in
+                store.timeFilter = newFilter
             }
 
-            // Agent filter pills
-            HStack(spacing: 4) {
-                agentFilterChip(title: "全部", agent: nil)
-                ForEach(AgentKind.allCases) { kind in
-                    agentFilterChip(title: kind.displayName, agent: kind)
-                }
-                Spacer()
+            AgentFilterBarView(selectedAgent: store.selectedAgent) { newAgent in
+                store.selectedAgent = newAgent
             }
 
-            let sessions = store.filteredSessions
+            let sessions = store.visibleSessions
             if sessions.isEmpty {
                 Text("当前筛选条件下暂无对话记录")
-                    .font(.system(size: 11.5))
+                    .font(.caption)
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, alignment: .center)
                     .padding(.vertical, 18)
@@ -294,46 +410,120 @@ public struct MenuBarPopoverView: View {
             } else {
                 LazyVStack(spacing: 6) {
                     ForEach(sessions) { session in
-                        conversationRow(session)
+                        ConversationRowView(
+                            session: session,
+                            isExpanded: store.expandedSessionId == session.id,
+                            isPinned: store.pinnedSessionId == session.id,
+                            referenceNow: store.lastUpdatedAt,
+                            onToggleExpand: {
+                                withAnimation(.easeInOut(duration: 0.16)) {
+                                    store.expandedSessionId = (store.expandedSessionId == session.id) ? nil : session.id
+                                }
+                            },
+                            onTogglePin: { store.togglePinSession(session.id) },
+                            onCopySummary: { store.copySessionSummary(session) }
+                        )
                     }
                 }
             }
         }
     }
+}
 
-    private func agentFilterChip(title: String, agent: AgentKind?) -> some View {
-        let isSelected = store.selectedAgent == agent
-        return Button {
-            store.selectedAgent = agent
-        } label: {
+private struct TimeFilterBarView: View {
+    let selectedFilter: ConversationTimeFilter
+    let onSelect: (ConversationTimeFilter) -> Void
+
+    var body: some View {
+        HStack(spacing: 4) {
+            ForEach(ConversationTimeFilter.allCases) { filter in
+                let isSelected = selectedFilter == filter
+                Button {
+                    onSelect(filter)
+                } label: {
+                    Text(filter.label)
+                        .font(.caption2.weight(isSelected ? .semibold : .regular))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3.5)
+                        .background(
+                            isSelected ? Color.accentColor.opacity(0.18) : Color.primary.opacity(0.05),
+                            in: Capsule()
+                        )
+                        .foregroundStyle(isSelected ? AnyShapeStyle(Color.accentColor) : AnyShapeStyle(.secondary))
+                }
+                .buttonStyle(.plain)
+            }
+            Spacer()
+        }
+    }
+}
+
+private struct AgentFilterBarView: View {
+    let selectedAgent: AgentKind?
+    let onSelect: (AgentKind?) -> Void
+
+    var body: some View {
+        HStack(spacing: 4) {
+            AgentFilterChip(title: "全部", accent: .accentColor, isSelected: selectedAgent == nil) {
+                onSelect(nil)
+            }
+            ForEach(AgentKind.allCases) { kind in
+                AgentFilterChip(title: kind.displayName, accent: kind.accentColor, isSelected: selectedAgent == kind) {
+                    onSelect(kind)
+                }
+            }
+            Spacer()
+        }
+    }
+}
+
+private struct AgentFilterChip: View {
+    let title: String
+    let accent: Color
+    let isSelected: Bool
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
             Text(title)
-                .font(.system(size: 10, weight: isSelected ? .semibold : .regular))
+                .font(.caption2.weight(isSelected ? .semibold : .regular))
                 .padding(.horizontal, 7)
                 .padding(.vertical, 2.5)
-                .background(
-                    isSelected ? (agent?.accentColor ?? Color.accentColor).opacity(0.18) : Color.clear,
-                    in: Capsule()
-                )
+                .background(isSelected ? accent.opacity(0.18) : Color.clear, in: Capsule())
                 .overlay(
                     Capsule()
                         .strokeBorder(Color.primary.opacity(isSelected ? 0 : 0.12), lineWidth: 0.6)
                 )
-                .foregroundStyle(isSelected ? (agent?.accentColor ?? Color.accentColor) : .secondary)
+                .foregroundStyle(isSelected ? AnyShapeStyle(accent) : AnyShapeStyle(.secondary))
         }
         .buttonStyle(.plain)
     }
+}
 
-    private func conversationRow(_ session: ConversationSession) -> some View {
-        let isExpanded = store.expandedSessionId == session.id
+private struct ConversationRowView: View {
+    let session: ConversationSession
+    let isExpanded: Bool
+    let isPinned: Bool
+    let referenceNow: Date
+    let onToggleExpand: () -> Void
+    let onTogglePin: () -> Void
+    let onCopySummary: () -> Void
 
-        return VStack(alignment: .leading, spacing: 5) {
+    var body: some View {
+        VStack(alignment: .leading, spacing: 5) {
             HStack(alignment: .firstTextBaseline, spacing: 6) {
                 Circle()
                     .fill(session.isActive ? Color.green : session.agent.accentColor.opacity(0.65))
                     .frame(width: 6, height: 6)
 
+                if isPinned {
+                    Image(systemName: "pin.fill")
+                        .font(.caption2)
+                        .foregroundStyle(.orange)
+                }
+
                 Text(session.title)
-                    .font(.system(size: 11.5, weight: .medium))
+                    .font(.caption.weight(.medium))
                     .lineLimit(1)
 
                 if session.isSubagent {
@@ -348,32 +538,33 @@ public struct MenuBarPopoverView: View {
                 Spacer(minLength: 4)
 
                 Text(TokenFormatter.compactTokens(session.tokens.totalTokens))
-                    .font(.system(size: 11.5, weight: .bold, design: .monospaced))
+                    .font(.caption.bold().monospacedDigit())
             }
 
             HStack(spacing: 6) {
                 AgentPillBadge(agent: session.agent, compact: true)
 
                 Text(session.modelName)
-                    .font(.system(size: 10, weight: .medium, design: .monospaced))
+                    .font(.caption2.monospaced())
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
 
                 Spacer()
 
                 if let tps = session.displayTokensPerSec {
-                    Text("\(TokenFormatter.speed(tps))")
-                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                    Text(TokenFormatter.speed(tps))
+                        .font(.caption2.weight(.semibold).monospacedDigit())
                         .foregroundStyle(session.agent.accentColor)
                 }
 
-                Text(TokenFormatter.relativeTime(from: session.lastActivityAt, now: store.snapshot.generatedAt))
-                    .font(.system(size: 9.5))
+                Text(TokenFormatter.relativeTime(from: session.lastActivityAt, now: referenceNow))
+                    .font(.caption2)
                     .foregroundStyle(.tertiary)
             }
 
-            // Context window pressure bar if known
-            if let fill = session.contextFillFraction, let used = session.contextUsedTokens, let limit = session.contextWindowLimit {
+            if let fill = session.contextFillFraction,
+               let used = session.contextUsedTokens,
+               let limit = session.contextWindowLimit {
                 HStack(spacing: 6) {
                     GeometryReader { geo in
                         ZStack(alignment: .leading) {
@@ -393,64 +584,97 @@ public struct MenuBarPopoverView: View {
 
             if isExpanded {
                 Divider().padding(.vertical, 2)
-                VStack(alignment: .leading, spacing: 3) {
-                    HStack(spacing: 10) {
-                        detailStat("新增输入", TokenFormatter.compactTokens(session.tokens.uncachedInput))
-                        detailStat("缓存读取", TokenFormatter.compactTokens(session.tokens.cacheRead))
-                        detailStat("输出", TokenFormatter.compactTokens(session.tokens.output))
-                        if let reas = session.tokens.reasoning {
-                            detailStat("含思考", TokenFormatter.compactTokens(reas))
-                        }
-                    }
-                    HStack(spacing: 10) {
-                        detailStat("缓存命中率", TokenFormatter.percent(session.tokens.cacheHitRate * 100))
-                        detailStat("估算费用", TokenFormatter.costUSD(session.estimatedCostUSD))
-                        detailStat("轮次", "\(session.turnCount)")
-                        if let avg = session.averageTokensPerSec {
-                            detailStat("均速", TokenFormatter.speed(avg))
-                        }
-                    }
-                }
+                ConversationDetailMetricsView(session: session)
             }
         }
         .padding(8)
         .background(Color.primary.opacity(isExpanded ? 0.07 : 0.035), in: RoundedRectangle(cornerRadius: 8))
         .contentShape(Rectangle())
-        .onTapGesture {
-            withAnimation(.easeInOut(duration: 0.16)) {
-                store.expandedSessionId = isExpanded ? nil : session.id
+        .onTapGesture(perform: onToggleExpand)
+        .swipeActions(edge: .leading, allowsFullSwipe: true) {
+            Button(action: onTogglePin) {
+                Label(isPinned ? "取消固定" : "固定到悬浮窗", systemImage: isPinned ? "pin.slash" : "pin.fill")
+            }
+            .tint(.orange)
+        }
+        .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+            Button(action: onCopySummary) {
+                Label("复制摘要", systemImage: "doc.on.doc")
+            }
+            .tint(.blue)
+        }
+        .contextMenu {
+            Button(action: onTogglePin) {
+                Label(isPinned ? "取消固定到悬浮窗" : "固定到悬浮窗", systemImage: isPinned ? "pin.slash" : "pin")
+            }
+            Button(action: onCopySummary) {
+                Label("复制 Token 摘要", systemImage: "doc.on.doc")
             }
         }
     }
+}
 
-    private func detailStat(_ label: String, _ value: String) -> some View {
+private struct ConversationDetailMetricsView: View {
+    let session: ConversationSession
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 10) {
+                DetailStatChip(label: "新增输入", value: TokenFormatter.compactTokens(session.tokens.uncachedInput))
+                DetailStatChip(label: "缓存读取", value: TokenFormatter.compactTokens(session.tokens.cacheRead))
+                DetailStatChip(label: "输出", value: TokenFormatter.compactTokens(session.tokens.output))
+                if let reas = session.tokens.reasoning {
+                    DetailStatChip(label: "含思考", value: TokenFormatter.compactTokens(reas))
+                }
+            }
+            HStack(spacing: 10) {
+                DetailStatChip(label: "缓存命中率", value: TokenFormatter.percent(session.tokens.cacheHitRate * 100))
+                DetailStatChip(label: "估算费用", value: TokenFormatter.costUSD(session.estimatedCostUSD))
+                DetailStatChip(label: "轮次", value: "\(session.turnCount)")
+                if let avg = session.averageTokensPerSec {
+                    DetailStatChip(label: "均速", value: TokenFormatter.speed(avg))
+                }
+            }
+        }
+    }
+}
+
+private struct DetailStatChip: View {
+    let label: LocalizedStringKey
+    let value: String
+
+    var body: some View {
         HStack(spacing: 3) {
             Text(label)
-                .font(.system(size: 9.5))
+                .font(.caption2)
                 .foregroundStyle(.tertiary)
             Text(value)
-                .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                .font(.caption2.weight(.semibold).monospacedDigit())
                 .foregroundStyle(.secondary)
         }
     }
+}
 
-    // MARK: - 7-Day Swift Charts Stacked Bar
+// MARK: - 7-Day Trend Chart
 
-    private var dailyTrendChartSection: some View {
+private struct DailyTrendChartSection: View {
+    let points: [DailyUsagePoint]
+
+    var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             Text("近 7 天 Token 趋势")
-                .font(.system(size: 11.5, weight: .semibold))
+                .font(.caption.weight(.semibold))
                 .foregroundStyle(.secondary)
 
-            if store.snapshot.dailySeries.allSatisfy({ $0.tokens.totalTokens == 0 }) {
+            if points.allSatisfy({ $0.tokens.totalTokens == 0 }) {
                 Text("近 7 天暂无 Token 消耗数据")
-                    .font(.system(size: 11))
+                    .font(.caption)
                     .foregroundStyle(.tertiary)
                     .frame(maxWidth: .infinity, alignment: .center)
                     .padding(.vertical, 16)
                     .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 8))
             } else {
-                Chart(store.snapshot.dailySeries) { point in
+                Chart(points) { point in
                     BarMark(
                         x: .value("日期", shortDayLabel(point.dayKey)),
                         y: .value("Tokens", point.tokens.totalTokens)
@@ -468,14 +692,14 @@ public struct MenuBarPopoverView: View {
                         AxisGridLine()
                         if let intVal = val.as(Int.self) {
                             AxisValueLabel(TokenFormatter.compactTokens(intVal))
-                                .font(.system(size: 9, design: .monospaced))
+                                .font(.caption2.monospacedDigit())
                         }
                     }
                 }
                 .chartXAxis {
-                    AxisMarks { val in
+                    AxisMarks { _ in
                         AxisValueLabel()
-                            .font(.system(size: 9, design: .monospaced))
+                            .font(.caption2.monospacedDigit())
                     }
                 }
                 .chartLegend(position: .bottom, alignment: .leading)
@@ -491,14 +715,21 @@ public struct MenuBarPopoverView: View {
         guard parts.count == 3 else { return dayKey }
         return "\(parts[1])/\(parts[2])"
     }
+}
 
-    // MARK: - Footer
+// MARK: - Footer Bar
 
-    private var footerBar: some View {
+private struct PopoverFooterBar: View {
+    let lastUpdatedAt: Date
+
+    var body: some View {
         HStack {
-            Text("更新于 \(store.snapshot.generatedAt.formatted(date: .omitted, time: .standard))")
-                .font(.system(size: 10, design: .monospaced))
-                .foregroundStyle(.tertiary)
+            HStack(spacing: 4) {
+                Text("更新于")
+                Text(lastUpdatedAt, format: .dateTime.hour().minute().second())
+            }
+            .font(.caption2.monospacedDigit())
+            .foregroundStyle(.tertiary)
 
             Spacer()
 
@@ -506,7 +737,7 @@ public struct MenuBarPopoverView: View {
                 NSApplication.shared.terminate(nil)
             }
             .buttonStyle(.plain)
-            .font(.system(size: 11))
+            .font(.caption)
             .foregroundStyle(.secondary)
         }
         .padding(.horizontal, 14)

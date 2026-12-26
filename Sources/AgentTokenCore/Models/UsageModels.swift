@@ -438,6 +438,23 @@ public struct AgentSnapshot: Codable, Sendable, Equatable, Identifiable {
     public var lowestRemainingPercent: Double? {
         quotas.compactMap(\.remainingPercent).min()
     }
+
+    /// Compare meaningful display state, ignoring volatile `lastSyncedAt` so unchanged polls skip SwiftUI redraws.
+    public static func == (lhs: AgentSnapshot, rhs: AgentSnapshot) -> Bool {
+        lhs.agent == rhs.agent
+            && lhs.isDetected == rhs.isDetected
+            && lhs.planLabel == rhs.planLabel
+            && lhs.statusNote == rhs.statusNote
+            && lhs.quotas == rhs.quotas
+            && lhs.sessions == rhs.sessions
+            && lhs.todayTokens == rhs.todayTokens
+            && lhs.todayCostUSD == rhs.todayCostUSD
+            && lhs.weekTokens == rhs.weekTokens
+            && lhs.weekCostUSD == rhs.weekCostUSD
+            && lhs.monthTokens == rhs.monthTokens
+            && lhs.monthCostUSD == rhs.monthCostUSD
+            && lhs.activeTokensPerSec == rhs.activeTokensPerSec
+    }
 }
 
 public struct MonitorSnapshot: Codable, Sendable, Equatable {

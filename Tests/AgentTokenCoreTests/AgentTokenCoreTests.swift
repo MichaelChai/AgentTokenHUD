@@ -1,13 +1,12 @@
 import AgentTokenCore
 import Foundation
 import SQLite3
-import XCTest
+import Testing
 
-final class AgentTokenCoreTests: XCTestCase {
+@Suite("Antigravity Provider")
+struct AntigravityProviderTests {
 
-    // MARK: - 1. Antigravity Transcript Parser Tests
-
-    func testAntigravityTranscriptAccountingAndCheckpoint() {
+    @Test func `Transcript separates cache read from uncached input and includes checkpoints`() throws {
         let jsonl = """
         {"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-26T13:00:31Z","content":"<USER_REQUEST>\\n帮我分析 token 消耗\\n</USER_REQUEST>"}
         {"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-26T13:00:31Z","model":"gemini-4-neon-high","input_tokens":23644,"cache_read_tokens":0,"output_tokens":572}
@@ -18,27 +17,23 @@ final class AgentTokenCoreTests: XCTestCase {
         """
 
         let parsed = AntigravityProvider.parseTranscriptContent(jsonl, conversationId: "conv-12345678")
-        XCTAssertNotNil(parsed.session)
-        XCTAssertTrue(parsed.hasUserRequestWrapper)
-        XCTAssertEqual(parsed.turns.count, 3)
+        let session = try #require(parsed.session)
+        #expect(parsed.hasUserRequestWrapper)
+        #expect(parsed.turns.count == 3)
+        #expect(session.title == "帮我分析 token 消耗")
+        #expect(session.modelName == "Gemini 4 Neon (High)")
+        #expect(session.tokens.uncachedInput == 23644 + 6744 + 30000)
+        #expect(session.tokens.cacheRead == 23645)
+        #expect(session.tokens.output == 572 + 947 + 1000)
+        #expect(session.tokens.reasoning == nil)
+        #expect(session.tokens.totalInput == 23644 + 6744 + 30000 + 23645)
+        #expect(session.contextUsedTokens == 30389)
 
-        let session = parsed.session!
-        XCTAssertEqual(session.title, "帮我分析 token 消耗")
-        XCTAssertEqual(session.modelName, "Gemini 4 Neon (High)")
-        // Antigravity: input_tokens is uncached, cache_read_tokens is separate
-        XCTAssertEqual(session.tokens.uncachedInput, 23644 + 6744 + 30000)
-        XCTAssertEqual(session.tokens.cacheRead, 23645)
-        XCTAssertEqual(session.tokens.output, 572 + 947 + 1000)
-        XCTAssertNil(session.tokens.reasoning)
-        XCTAssertEqual(session.tokens.totalInput, 23644 + 6744 + 30000 + 23645)
-        // Latest non-checkpoint context window usage: step 5 (6744 + 23645 = 30389)
-        XCTAssertEqual(session.contextUsedTokens, 30389)
-        // Derived speed from step 1 (572 / 9s ≈ 63.55 tok/s) and step 5 (947 / 15s ≈ 63.13 tok/s)
-        XCTAssertNotNil(session.latestTokensPerSec)
-        XCTAssertEqual(session.latestTokensPerSec!, 947.0 / 15.0, accuracy: 0.1)
+        let latestSpeed = try #require(session.latestTokensPerSec)
+        #expect(abs(latestSpeed - (947.0 / 15.0)) < 0.1)
     }
 
-    func testAgyUsageJSONFlexibleParser() throws {
+    @Test func `agy usage JSON parser extracts 5-hour and weekly quota signals`() throws {
         let sample = """
         {
           "planName": "Google AI Pro",
@@ -50,15 +45,18 @@ final class AgentTokenCoreTests: XCTestCase {
         """
         let json = try JSONSerialization.jsonObject(with: Data(sample.utf8))
         let parsed = AntigravityProvider.parseAgyUsageJSON(json)
-        XCTAssertEqual(parsed.planLabel, "Google AI Pro")
-        XCTAssertEqual(parsed.signals.count, 2)
-        XCTAssertEqual(parsed.signals.first(where: { $0.windowType == .fiveHour })?.usedPercent, 35.0)
-        XCTAssertEqual(parsed.signals.first(where: { $0.windowType == .weekly })?.usedPercent, 28.0)
+
+        #expect(parsed.planLabel == "Google AI Pro")
+        #expect(parsed.signals.count == 2)
+        #expect(parsed.signals.first(where: { $0.windowType == .fiveHour })?.usedPercent == 35.0)
+        #expect(parsed.signals.first(where: { $0.windowType == .weekly })?.usedPercent == 28.0)
     }
+}
 
-    // MARK: - 2. Codex Rollout Parser Tests
+@Suite("Codex Provider")
+struct CodexProviderTests {
 
-    func testCodexTokenUsageRecordAndRateLimits() {
+    @Test func `Rollout parses token_usage_record, reasoning tokens, speed, and rate_limits without double counting`() throws {
         let jsonl = """
         {"timestamp":"2026-12-20T04:06:23.000Z","type":"session_meta","payload":{"id":"sess-abc","cwd":"/tmp/demo-app"}}
         {"timestamp":"2026-12-20T04:06:24.000Z","type":"event_msg","payload":{"type":"user_message","message":"重构登录模块并补充单测"}}
@@ -68,57 +66,25 @@ final class AgentTokenCoreTests: XCTestCase {
         """
 
         let parsed = CodexProvider.parseRolloutContent(jsonl, fallbackSessionId: "fallback")
-        XCTAssertNotNil(parsed.session)
-        XCTAssertEqual(parsed.turns.count, 1) // Must NOT double-count token_count duplicates
+        let session = try #require(parsed.session)
+        #expect(parsed.turns.count == 1)
+        #expect(session.title == "重构登录模块并补充单测")
+        #expect(session.modelName == "gpt-6.3-astra")
+        #expect(session.tokens.uncachedInput == 16519 - 11136)
+        #expect(session.tokens.cacheRead == 11136)
+        #expect(session.tokens.output == 200)
+        #expect(session.tokens.reasoning == 45)
+        #expect(session.tokens.totalTokens == 16719)
+        #expect(session.contextWindowLimit == 258400)
 
-        let s = parsed.session!
-        XCTAssertEqual(s.title, "重构登录模块并补充单测")
-        XCTAssertEqual(s.modelName, "gpt-6.3-astra")
-        XCTAssertEqual(s.tokens.uncachedInput, 16519 - 11136)
-        XCTAssertEqual(s.tokens.cacheRead, 11136)
-        XCTAssertEqual(s.tokens.output, 200)
-        XCTAssertEqual(s.tokens.reasoning, 45)
-        XCTAssertEqual(s.tokens.totalTokens, 16719)
-        XCTAssertEqual(s.contextWindowLimit, 258400)
-        // 200 output tokens / 4.0 seconds = 50.0 tok/s
-        XCTAssertEqual(s.latestTokensPerSec ?? 0, 50.0, accuracy: 0.1)
-
-        XCTAssertEqual(parsed.latestRateLimit?.planType, "prolite")
-        XCTAssertEqual(parsed.latestRateLimit?.primaryUsedPercent, 42.0)
-        XCTAssertEqual(parsed.latestRateLimit?.secondaryUsedPercent, 18.0)
+        let speed = try #require(session.latestTokensPerSec)
+        #expect(abs(speed - 50.0) < 0.1)
+        #expect(parsed.latestRateLimit?.planType == "prolite")
+        #expect(parsed.latestRateLimit?.primaryUsedPercent == 42.0)
+        #expect(parsed.latestRateLimit?.secondaryUsedPercent == 18.0)
     }
 
-    func testCodexExpiredRateLimitAutoResetsTo100Percent() {
-        let now = DateParsing.parseISO8601("2026-12-26T14:00:00Z")!
-        let pastReset = now.addingTimeInterval(-3600)
-        let sampledAt = now.addingTimeInterval(-7200)
-
-        let expiredSignal = CodexProvider.makeQuotaSignal(
-            windowType: .weekly,
-            rawUsedPercent: 35.0,
-            resetsAt: pastReset,
-            sampledAt: sampledAt,
-            now: now
-        )
-        XCTAssertEqual(expiredSignal.usedPercent, 0.0)
-        XCTAssertNil(expiredSignal.resetsAt)
-        XCTAssertEqual(expiredSignal.sampledAt, sampledAt)
-
-        let activeReset = now.addingTimeInterval(3600)
-        let activeSignal = CodexProvider.makeQuotaSignal(
-            windowType: .fiveHour,
-            rawUsedPercent: 12.0,
-            resetsAt: activeReset,
-            sampledAt: sampledAt,
-            authNewerThanLog: true,
-            now: now
-        )
-        XCTAssertEqual(activeSignal.usedPercent, 12.0)
-        XCTAssertNotNil(activeSignal.note)
-    }
-
-    func testCodexFallbackTokenCountDeduplication() {
-        // Older rollout without token_usage_record, with duplicate token_count events
+    @Test func `Legacy token_count fallback deduplicates identical cumulative snapshots`() throws {
         let jsonl = """
         {"timestamp":"2026-12-20T04:00:00.000Z","type":"turn_context","payload":{"model":"codex-mini"}}
         {"timestamp":"2026-12-20T04:00:05.000Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":5000,"cached_input_tokens":3000,"output_tokens":100,"reasoning_output_tokens":20,"total_tokens":5100}}}}
@@ -126,74 +92,117 @@ final class AgentTokenCoreTests: XCTestCase {
         {"timestamp":"2026-12-20T04:00:15.000Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":12000,"cached_input_tokens":9000,"output_tokens":400,"reasoning_output_tokens":120,"total_tokens":12400}}}}
         """
         let parsed = CodexProvider.parseRolloutContent(jsonl, fallbackSessionId: "legacy-1")
-        XCTAssertEqual(parsed.turns.count, 2)
-        XCTAssertEqual(parsed.session?.tokens.totalTokens, 12400)
-        XCTAssertEqual(parsed.session?.tokens.reasoning, 120)
+        let session = try #require(parsed.session)
+        #expect(parsed.turns.count == 2)
+        #expect(session.tokens.totalTokens == 12400)
+        #expect(session.tokens.reasoning == 120)
     }
 
-    // MARK: - 3. Grok Build (Cursor SQLite + TUI) & Monthly Billing Cycle Tests
+    @Test func `Expired rate_limit resets to zero used percent automatically`() throws {
+        let now = try #require(DateParsing.parseISO8601("2026-12-26T14:00:00Z"))
+        let sampledAt = now.addingTimeInterval(-7200)
 
-    func testGrokBuildReadOnlyCursorSQLite() throws {
+        let expiredSignal = CodexProvider.makeQuotaSignal(
+            windowType: .weekly,
+            rawUsedPercent: 35.0,
+            resetsAt: now.addingTimeInterval(-3600),
+            sampledAt: sampledAt,
+            now: now
+        )
+        #expect(expiredSignal.usedPercent == 0.0)
+        #expect(expiredSignal.resetsAt == nil)
+        #expect(expiredSignal.sampledAt == sampledAt)
+
+        let activeSignal = CodexProvider.makeQuotaSignal(
+            windowType: .fiveHour,
+            rawUsedPercent: 12.0,
+            resetsAt: now.addingTimeInterval(3600),
+            sampledAt: sampledAt,
+            authNewerThanLog: true,
+            now: now
+        )
+        #expect(activeSignal.usedPercent == 12.0)
+        #expect(activeSignal.note != nil)
+    }
+}
+
+@Suite("Grok Build & Billing Cycles")
+struct GrokBuildProviderTests {
+
+    @Test func `Read-only Cursor state.vscdb extracts model, token breakdown, and exact speed`() throws {
         let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("grok-test-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: tmpDir) }
 
         let dbURL = tmpDir.appendingPathComponent("state.vscdb")
         var db: OpaquePointer?
-        XCTAssertEqual(sqlite3_open(dbURL.path, &db), SQLITE_OK)
+        try #require(sqlite3_open(dbURL.path, &db) == SQLITE_OK)
         defer { sqlite3_close(db) }
 
         let createSQL = "CREATE TABLE cursorDiskKV (key TEXT PRIMARY KEY, value BLOB);"
-        XCTAssertEqual(sqlite3_exec(db, createSQL, nil, nil, nil), SQLITE_OK)
+        try #require(sqlite3_exec(db, createSQL, nil, nil, nil) == SQLITE_OK)
 
         let compJSON = #"{"name":"优化 SwiftUI 列表性能","createdAt":1766700000000,"modelConfig":{"modelName":"claude-4.5-sonnet"}}"#
         let bubbleJSON = #"{"type":2,"createdAt":"2026-12-26T10:00:00Z","tokenCount":{"inputTokens":12000,"outputTokens":1500,"cacheReadTokens":8000},"modelInfo":{"modelName":"claude-4.5-sonnet"},"timingInfo":{"clientStartTime":1766743200000,"clientEndTime":1766743215000}}"#
 
-        func insert(key: String, val: String) {
+        func insert(key: String, val: String) throws {
             var stmt: OpaquePointer?
             sqlite3_prepare_v2(db, "INSERT INTO cursorDiskKV (key, value) VALUES (?, ?);", -1, &stmt, nil)
+            defer { sqlite3_finalize(stmt) }
             sqlite3_bind_text(stmt, 1, (key as NSString).utf8String, -1, nil)
             sqlite3_bind_text(stmt, 2, (val as NSString).utf8String, -1, nil)
-            XCTAssertEqual(sqlite3_step(stmt), SQLITE_DONE)
-            sqlite3_finalize(stmt)
+            try #require(sqlite3_step(stmt) == SQLITE_DONE)
         }
 
-        insert(key: "composerData:comp-1", val: compJSON)
-        insert(key: "bubbleId:comp-1:bub-1", val: bubbleJSON)
+        try insert(key: "composerData:comp-1", val: compJSON)
+        try insert(key: "bubbleId:comp-1:bub-1", val: bubbleJSON)
 
         let parsed = GrokBuildProvider.parseCursorStateDB(at: dbURL)
-        XCTAssertEqual(parsed.sessions.count, 1)
-        let s = parsed.sessions[0]
-        XCTAssertEqual(s.title, "优化 SwiftUI 列表性能")
-        XCTAssertEqual(s.modelName, "claude-4.5-sonnet")
-        XCTAssertEqual(s.tokens.uncachedInput, 4000)
-        XCTAssertEqual(s.tokens.cacheRead, 8000)
-        XCTAssertEqual(s.tokens.output, 1500)
-        // 1500 tokens / 15s = 100 tok/s
-        XCTAssertEqual(s.latestTokensPerSec ?? 0, 100.0, accuracy: 0.1)
+        let session = try #require(parsed.sessions.first)
+        #expect(parsed.sessions.count == 1)
+        #expect(session.title == "优化 SwiftUI 列表性能")
+        #expect(session.modelName == "claude-4.5-sonnet")
+        #expect(session.tokens.uncachedInput == 4000)
+        #expect(session.tokens.cacheRead == 8000)
+        #expect(session.tokens.output == 1500)
+        let speed = try #require(session.latestTokensPerSec)
+        #expect(abs(speed - 100.0) < 0.1)
     }
 
-    func testLegacyCursorMonthlyBillingCycleMath() {
+    struct BillingCycleCase: Sendable {
+        let year: Int
+        let month: Int
+        let day: Int
+        let cycleDay: Int
+        let expectedStart: String
+        let expectedReset: String
+    }
+
+    @Test(
+        "Legacy Cursor monthly billing cycle calculates accurate reset windows",
+        arguments: [
+            BillingCycleCase(year: 2026, month: 12, day: 26, cycleDay: 15, expectedStart: "2026-12-15", expectedReset: "2027-01-15"),
+            BillingCycleCase(year: 2026, month: 12, day: 10, cycleDay: 15, expectedStart: "2026-11-15", expectedReset: "2026-12-15"),
+            BillingCycleCase(year: 2026, month: 12, day: 1, cycleDay: 1, expectedStart: "2026-12-01", expectedReset: "2027-01-01"),
+            BillingCycleCase(year: 2027, month: 1, day: 5, cycleDay: 28, expectedStart: "2026-12-28", expectedReset: "2027-01-28")
+        ]
+    )
+    func monthlyBillingCycle(_ testCase: BillingCycleCase) throws {
         var cal = Calendar(identifier: .gregorian)
-        cal.timeZone = TimeZone(secondsFromGMT: 8 * 3600)!
+        cal.timeZone = try #require(TimeZone(secondsFromGMT: 8 * 3600))
+        let now = try #require(cal.date(from: DateComponents(year: testCase.year, month: testCase.month, day: testCase.day, hour: 12)))
 
-        // Dec 26, cycle resets on day 15 -> start = Dec 15, nextReset = Jan 15
-        let dec26 = cal.date(from: DateComponents(year: 2026, month: 12, day: 26, hour: 21))!
-        let r1 = DateParsing.currentMonthlyCycleRange(now: dec26, cycleDay: 15, calendar: cal)
-        XCTAssertEqual(DateParsing.localDayKey(for: r1.start, calendar: cal), "2026-12-15")
-        XCTAssertEqual(DateParsing.localDayKey(for: r1.nextReset, calendar: cal), "2027-01-15")
-
-        // Dec 10, cycle resets on day 15 -> start = Nov 15, nextReset = Dec 15
-        let dec10 = cal.date(from: DateComponents(year: 2026, month: 12, day: 10, hour: 9))!
-        let r2 = DateParsing.currentMonthlyCycleRange(now: dec10, cycleDay: 15, calendar: cal)
-        XCTAssertEqual(DateParsing.localDayKey(for: r2.start, calendar: cal), "2026-11-15")
-        XCTAssertEqual(DateParsing.localDayKey(for: r2.nextReset, calendar: cal), "2026-12-15")
+        let range = DateParsing.currentMonthlyCycleRange(now: now, cycleDay: testCase.cycleDay, calendar: cal)
+        #expect(DateParsing.localDayKey(for: range.start, calendar: cal) == testCase.expectedStart)
+        #expect(DateParsing.localDayKey(for: range.nextReset, calendar: cal) == testCase.expectedReset)
     }
+}
 
-    // MARK: - 4. Aggregator & Depletion Pacing Tests
+@Suite("Metrics Aggregation & Guardrails")
+struct MetricsAggregatorTests {
 
-    func testAggregatorDepletionPacingAndLegacyMonthlyOrder() {
-        let now = DateParsing.parseISO8601("2026-12-26T14:00:00Z")!
+    @Test func `Depletion pacing predicts exhaustion and honors custom agent order`() throws {
+        let now = try #require(DateParsing.parseISO8601("2026-12-26T14:00:00Z"))
         let turn = TurnUsageEvent(
             id: "t1",
             agent: .codex,
@@ -202,6 +211,7 @@ final class AgentTokenCoreTests: XCTestCase {
             modelName: "gpt-6.3-astra",
             tokens: TokenBreakdown(uncachedInput: 50_000, cacheRead: 150_000, output: 10_000, reasoning: 3_000)
         )
+
         let codexRes = ProviderCollectResult(
             agent: .codex,
             isDetected: true,
@@ -230,16 +240,48 @@ final class AgentTokenCoreTests: XCTestCase {
         var settings = MonitorSettings.default
         settings.grokPlanMode = .legacyCursorMonthly
         settings.grokBillingCycleDay = 15
+        settings.agentOrder = [.grokBuild, .codex, .antigravity]
 
         let snap = MetricsAggregator.buildSnapshot(from: [codexRes, grokRes], settings: settings, now: now)
-        let codexSnap = snap.agents.first(where: { $0.agent == .codex })!
-        let fiveHour = codexSnap.quotas.first(where: { $0.windowType == .fiveHour })!
-        XCTAssertEqual(fiveHour.remainingPercent, 50.0)
-        // 210k tokens used in last hour = 50% -> remaining 210k -> projected exhaustion in ~1 hour (< 3h reset)
-        XCTAssertTrue(fiveHour.willExhaustBeforeReset)
+        #expect(snap.agents.map(\.agent) == [.grokBuild, .codex])
 
-        // Legacy Cursor Monthly plan places Monthly window first
-        let grokSnap = snap.agents.first(where: { $0.agent == .grokBuild })!
-        XCTAssertEqual(grokSnap.quotas.first?.windowType, .monthly)
+        let codexSnap = try #require(snap.agents.first(where: { $0.agent == .codex }))
+        let fiveHour = try #require(codexSnap.quotas.first(where: { $0.windowType == .fiveHour }))
+        #expect(fiveHour.remainingPercent == 50.0)
+        #expect(fiveHour.willExhaustBeforeReset)
+
+        let grokSnap = try #require(snap.agents.first(where: { $0.agent == .grokBuild }))
+        #expect(grokSnap.quotas.first?.windowType == .monthly)
+    }
+
+    @Test func `AgentSnapshot equality ignores volatile lastSyncedAt timestamp`() {
+        let t1 = Date(timeIntervalSince1970: 1_700_000_000)
+        let t2 = Date(timeIntervalSince1970: 1_700_000_005)
+        let s1 = AgentSnapshot(agent: .codex, isDetected: true, lastSyncedAt: t1)
+        let s2 = AgentSnapshot(agent: .codex, isDetected: true, lastSyncedAt: t2)
+        #expect(s1 == s2)
+    }
+
+    @Test(
+        "Turn throughput filters implausible duration or speed artifacts",
+        arguments: [
+            (output: 100, duration: 2.0, valid: true),
+            (output: 500, duration: 0.1, valid: false),
+            (output: 0, duration: 5.0, valid: false),
+            (output: 50_000, duration: 1.0, valid: false)
+        ]
+    )
+    func speedSanityGuard(output: Int, duration: Double, valid: Bool) {
+        let turn = TurnUsageEvent(
+            id: "speed-test",
+            agent: .antigravity,
+            sessionId: "s",
+            timestamp: Date(),
+            modelName: "Gemini 4 Neon (High)",
+            tokens: TokenBreakdown(output: output),
+            durationSeconds: duration,
+            speedConfidence: .liveEstimated
+        )
+        #expect((turn.tokensPerSecond != nil) == valid)
     }
 }

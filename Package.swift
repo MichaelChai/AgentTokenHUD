@@ -1,10 +1,10 @@
-// swift-tools-version: 6.0
+// swift-tools-version: 6.2
 import PackageDescription
 
 let package = Package(
     name: "AgentTokenHUD",
     platforms: [
-        .macOS(.v14)
+        .macOS(.v26)
     ],
     products: [
         .library(
@@ -30,6 +30,7 @@ let package = Package(
             dependencies: ["AgentTokenCore"],
             linkerSettings: [
                 .linkedFramework("AppKit"),
+                .linkedFramework("AppIntents"),
                 .linkedFramework("SwiftUI"),
                 .linkedFramework("Charts"),
                 .linkedFramework("ServiceManagement"),

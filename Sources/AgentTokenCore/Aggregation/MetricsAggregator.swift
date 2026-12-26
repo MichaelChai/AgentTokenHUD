@@ -19,8 +19,11 @@ public enum MetricsAggregator {
             allDailyPoints.append(contentsOf: buildDailySeries(turns: result.turns, agent: result.agent, now: now, calendar: calendar))
         }
 
-        // Preserve stable AgentKind order
-        let order: [AgentKind] = [.antigravity, .codex, .grokBuild]
+        // Preserve user-customized AgentKind order (falling back to default order for any missing agent)
+        var order = settings.agentOrder
+        for kind in AgentKind.allCases where !order.contains(kind) {
+            order.append(kind)
+        }
         agentSnapshots.sort { a, b in
             (order.firstIndex(of: a.agent) ?? 99) < (order.firstIndex(of: b.agent) ?? 99)
         }

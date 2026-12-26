@@ -5,12 +5,16 @@ import SwiftUI
 
 @MainActor
 public final class AppDelegate: NSObject, NSApplicationDelegate {
-    private let store = UsageStore()
+    private let store: UsageStore
     private var statusItem: NSStatusItem!
     private var popover: NSPopover!
     private var hudPanel: FloatingHUDPanel!
     private var settingsWindow: NSWindow?
-    private var eventMonitor: Any?
+
+    public init(store: UsageStore) {
+        self.store = store
+        super.init()
+    }
 
     public func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
@@ -29,14 +33,12 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         store.start()
-        observeStoreChanges()
+        observeMenuBarChanges()
+        observeHUDLayoutChanges()
     }
 
     public func applicationWillTerminate(_ notification: Notification) {
         store.stop()
-        if let eventMonitor {
-            NSEvent.removeMonitor(eventMonitor)
-        }
     }
 
     // MARK: - Setup
@@ -52,10 +54,18 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func setupPopover() {
+        let maxHeight = (NSScreen.main?.visibleFrame.height ?? 720) - 48
+        let size = NSSize(width: 472, height: min(620, max(460, maxHeight)))
         popover = NSPopover()
         popover.behavior = .transient
         popover.animates = true
-        popover.contentViewController = NSHostingController(rootView: MenuBarPopoverView(store: store))
+        popover.contentSize = size
+
+        let hostingController = NSHostingController(rootView: MenuBarPopoverView(store: store))
+        // Prevent macOS 26/27 ScrollView + swipeActionsContainer from expanding NSPopover past fixed height
+        hostingController.sizingOptions = []
+        hostingController.preferredContentSize = size
+        popover.contentViewController = hostingController
     }
 
     private func setupFloatingHUD() {
@@ -63,20 +73,33 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         hudPanel.syncWithSettings(store.settings)
     }
 
-    // MARK: - Reactive Observation Loop
+    // MARK: - Narrow Reactive Observation Loops
 
-    private func observeStoreChanges() {
+    private func observeMenuBarChanges() {
         withObservationTracking {
-            _ = store.snapshot
-            _ = store.settings
+            _ = store.menuBarCompactTitle
         } onChange: { [weak self] in
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.updateStatusBarButton()
-                if self.store.settings.showFloatingHUD {
-                    self.hudPanel.resizeToFitContent(animated: false)
-                }
-                self.observeStoreChanges()
+                self.observeMenuBarChanges()
+            }
+        }
+    }
+
+    private func observeHUDLayoutChanges() {
+        withObservationTracking {
+            _ = store.showFloatingHUD
+            _ = store.hudDisplayMode
+            _ = store.hudClickThrough
+            _ = store.primaryHUDSession
+            _ = store.topActiveSessions
+            _ = store.lowestQuota
+        } onChange: { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.hudPanel.syncWithSettings(self.store.settings)
+                self.observeHUDLayoutChanges()
             }
         }
     }
@@ -126,26 +149,26 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         let menu = NSMenu()
 
         let hudItem = NSMenuItem(
-            title: store.settings.showFloatingHUD ? "隐藏悬浮窗" : "显示悬浮窗",
+            title: store.showFloatingHUD ? "隐藏悬浮窗" : "显示悬浮窗",
             action: #selector(menuToggleHUD),
             keyEquivalent: "h"
         )
         hudItem.target = self
         menu.addItem(hudItem)
 
-        let modeTitle = store.settings.hudDisplayMode == .pill ? "切换悬浮窗：迷你卡片" : "切换悬浮窗：胶囊条"
+        let modeTitle = store.hudDisplayMode == .pill ? "切换悬浮窗：迷你卡片" : "切换悬浮窗：胶囊条"
         let modeItem = NSMenuItem(title: modeTitle, action: #selector(menuToggleHUDMode), keyEquivalent: "m")
         modeItem.target = self
-        modeItem.isEnabled = store.settings.showFloatingHUD
+        modeItem.isEnabled = store.showFloatingHUD
         menu.addItem(modeItem)
 
         let clickItem = NSMenuItem(
-            title: store.settings.hudClickThrough ? "解除悬浮窗点击穿透" : "锁定悬浮窗（点击穿透）",
+            title: store.hudClickThrough ? "解除悬浮窗点击穿透" : "锁定悬浮窗（点击穿透）",
             action: #selector(menuToggleClickThrough),
             keyEquivalent: ""
         )
         clickItem.target = self
-        clickItem.isEnabled = store.settings.showFloatingHUD
+        clickItem.isEnabled = store.showFloatingHUD
         menu.addItem(clickItem)
 
         menu.addItem(.separator())
@@ -169,29 +192,12 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         statusItem.menu = nil
     }
 
-    @objc private func menuToggleHUD() {
-        store.toggleFloatingHUD()
-    }
-
-    @objc private func menuToggleHUDMode() {
-        store.toggleHUDMode()
-    }
-
-    @objc private func menuToggleClickThrough() {
-        store.toggleHUDClickThrough()
-    }
-
-    @objc private func menuRefreshNow() {
-        store.refreshNow()
-    }
-
-    @objc private func menuOpenSettings() {
-        openSettingsWindow()
-    }
-
-    @objc private func menuQuit() {
-        NSApp.terminate(nil)
-    }
+    @objc private func menuToggleHUD() { store.toggleFloatingHUD() }
+    @objc private func menuToggleHUDMode() { store.toggleHUDMode() }
+    @objc private func menuToggleClickThrough() { store.toggleHUDClickThrough() }
+    @objc private func menuRefreshNow() { store.refreshNow() }
+    @objc private func menuOpenSettings() { openSettingsWindow() }
+    @objc private func menuQuit() { NSApp.terminate(nil) }
 
     // MARK: - Settings Window
 
@@ -200,12 +206,12 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
 
         if let settingsWindow {
             settingsWindow.makeKeyAndOrderFront(nil)
-            NSApp.activate(ignoringOtherApps: true)
+            NSApp.activate()
             return
         }
 
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 510, height: 500),
+            contentRect: NSRect(x: 0, y: 0, width: 520, height: 500),
             styleMask: [.titled, .closable, .miniaturizable],
             backing: .buffered,
             defer: false
@@ -217,6 +223,6 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         self.settingsWindow = window
 
         window.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
+        NSApp.activate()
     }
 }
