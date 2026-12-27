@@ -213,7 +213,7 @@ private struct SummaryMetricTile: View {
     }
 }
 
-// MARK: - Agent Quotas Section (with macOS 27 Drag-to-Reorder)
+// MARK: - Agent Quotas Section (Drag-to-Reorder on macOS 26 & 27)
 
 private struct AgentQuotasSectionView: View {
     let agents: [AgentSnapshot]
@@ -228,13 +228,12 @@ private struct AgentQuotasSectionView: View {
 
                 Spacer()
 
-                if #available(macOS 27, *) {
-                    Text("支持拖拽排序")
-                        .font(.caption2)
-                        .foregroundStyle(.tertiary)
-                }
+                Text("支持拖拽排序")
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
             }
 
+            #if compiler(>=6.4)
             if #available(macOS 27, *) {
                 VStack(spacing: 8) {
                     ForEach(agents) { agentSnap in
@@ -261,11 +260,51 @@ private struct AgentQuotasSectionView: View {
                     onReorderAgents(ids)
                 }
             } else {
-                VStack(spacing: 8) {
-                    ForEach(agents) { agentSnap in
-                        AgentQuotaCardView(snapshot: agentSnap)
+                DraggableAgentCardsFallbackView(agents: agents, onReorderAgents: onReorderAgents)
+            }
+            #else
+            DraggableAgentCardsFallbackView(agents: agents, onReorderAgents: onReorderAgents)
+            #endif
+        }
+    }
+}
+
+private struct DraggableAgentCardsFallbackView: View {
+    let agents: [AgentSnapshot]
+    let onReorderAgents: ([AgentID]) -> Void
+
+    @State private var targetedAgentID: AgentID?
+
+    var body: some View {
+        VStack(spacing: 8) {
+            ForEach(agents) { agentSnap in
+                AgentQuotaCardView(snapshot: agentSnap)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 10)
+                            .strokeBorder(Color.accentColor.opacity(targetedAgentID == agentSnap.agent ? 0.75 : 0), lineWidth: 1.5)
+                    )
+                    .draggable(agentSnap.agent.rawValue)
+                    .dropDestination(for: String.self) { droppedItems, _ in
+                        guard let sourceRaw = droppedItems.first else { return false }
+                        let sourceID = AgentID(rawValue: sourceRaw)
+                        let targetID = agentSnap.agent
+                        guard sourceID != targetID else { return false }
+                        var ids = agents.map(\.agent)
+                        guard let fromIndex = ids.firstIndex(of: sourceID),
+                              let toIndex = ids.firstIndex(of: targetID) else {
+                            return false
+                        }
+                        let moved = ids.remove(at: fromIndex)
+                        ids.insert(moved, at: toIndex)
+                        onReorderAgents(ids)
+                        return true
+                    } isTargeted: { isTargeted in
+                        if isTargeted {
+                            targetedAgentID = agentSnap.agent
+                        } else if targetedAgentID == agentSnap.agent {
+                            targetedAgentID = nil
+                        }
                     }
-                }
             }
         }
     }
