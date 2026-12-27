@@ -29,7 +29,7 @@ enum AgentTokenHUDMain {
         let sem = DispatchSemaphore(value: 0)
         Task {
             let engine = MonitorEngine(settings: .load())
-            let snap = await engine.refreshNow()
+            let snap = await engine.refreshNow(waitForAsyncQuotas: true)
             if asJSON {
                 let encoder = JSONEncoder()
                 encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
@@ -41,7 +41,7 @@ enum AgentTokenHUDMain {
                 print("=== AgentTokenHUD Local Snapshot (\(snap.generatedAt)) ===")
                 print("Today Total: \(TokenFormatter.compactTokens(snap.totalTodayTokens.totalTokens)) (\(TokenFormatter.costUSD(snap.totalTodayCostUSD))) | Month Total: \(TokenFormatter.compactTokens(snap.totalMonthTokens.totalTokens))")
                 for a in snap.agents {
-                    print("\n[\(a.agent.displayName)] detected=\(a.isDetected) plan=\(a.planLabel ?? "-") sessions=\(a.sessions.count) today=\(TokenFormatter.compactTokens(a.todayTokens.totalTokens))")
+                    print("\n[\(a.descriptor.displayName)] detected=\(a.isDetected) plan=\(a.planLabel ?? "-") sessions=\(a.sessions.count) today=\(TokenFormatter.compactTokens(a.todayTokens.totalTokens))")
                     for q in a.quotas {
                         let pct = q.remainingPercent.map { "rem=\(TokenFormatter.percent($0))" } ?? "tokens=\(TokenFormatter.compactTokens(q.localTokensInWindow))"
                         let reset = q.resetsAt.map { " reset=\(TokenFormatter.countdown(to: $0))" } ?? ""

@@ -4,7 +4,15 @@ import Foundation
 /// Extracts exact model names, input/cache/output/reasoning tokens, millisecond-derived tok/s,
 /// and authoritative 5-hour / weekly rate_limits.
 public actor CodexProvider: AgentProvider {
-    public nonisolated let agentKind: AgentKind = .codex
+    public nonisolated let agentID: AgentID = .codex
+    public nonisolated let descriptor: AgentDescriptor = .codex
+
+    public nonisolated func watchedPaths(for settings: MonitorSettings) -> [String] {
+        [
+            settings.resolvedCodexSessionsDir.path,
+            settings.resolvedCodexSessionsDir.deletingLastPathComponent().path
+        ]
+    }
 
     private struct CachedSessionFile {
         var mtime: Date
@@ -186,7 +194,8 @@ public actor CodexProvider: AgentProvider {
     public static func parseRolloutContent(
         _ content: String,
         fallbackSessionId: String,
-        now: Date = Date()
+        now: Date = Date(),
+        catalog: ModelCatalogService = .shared
     ) -> RolloutParseOutput {
         var sessionId = fallbackSessionId
         var isSubagent = false
@@ -455,7 +464,7 @@ public actor CodexProvider: AgentProvider {
 
         for t in turns {
             totalTokens = totalTokens + t.tokens
-            totalCost += PricingTable.estimateCostUSD(tokens: t.tokens, modelName: t.modelName, agent: .codex)
+            totalCost += catalog.estimateCostUSD(tokens: t.tokens, modelName: t.modelName, agentId: AgentID.codex.rawValue)
             if let tps = t.tokensPerSecond {
                 speedSamples.append(tps)
                 latestSpeed = tps
@@ -464,11 +473,12 @@ public actor CodexProvider: AgentProvider {
         }
 
         let avgSpeed = speedSamples.isEmpty ? nil : speedSamples.reduce(0, +) / Double(speedSamples.count)
+        let resolvedMeta = catalog.resolve(modelName: currentModel, agentId: AgentID.codex.rawValue)
         let session = ConversationSession(
             id: "codex:\(sessionId)",
             agent: .codex,
             title: title ?? "Codex \(String(sessionId.prefix(8)))",
-            modelName: currentModel,
+            modelName: resolvedMeta.displayName,
             startedAt: start,
             lastActivityAt: last,
             tokens: totalTokens,
@@ -478,7 +488,7 @@ public actor CodexProvider: AgentProvider {
             speedConfidence: latestConfidence,
             turnCount: turns.count,
             contextUsedTokens: latestContextUsed,
-            contextWindowLimit: contextWindowLimit ?? PricingTable.defaultContextLimit(for: currentModel, agent: .codex),
+            contextWindowLimit: contextWindowLimit ?? resolvedMeta.contextWindow,
             isActive: false,
             isSubagent: isSubagent
         )

@@ -213,13 +213,14 @@ private struct FloatingHUDAgentRow: View {
     let snapshot: AgentSnapshot
 
     var body: some View {
+        let desc = snapshot.descriptor
         VStack(alignment: .leading, spacing: 3) {
             HStack(spacing: 5) {
-                AgentPillBadge(agent: snapshot.agent, compact: true)
+                AgentPillBadge(descriptor: desc, compact: true)
                 if let tps = snapshot.activeTokensPerSec {
                     Text(TokenFormatter.speed(tps))
                         .font(.caption2.weight(.semibold).monospacedDigit())
-                        .foregroundStyle(snapshot.agent.accentColor)
+                        .foregroundStyle(desc.accentColor)
                 }
                 Spacer()
                 Text("今 \(TokenFormatter.compactTokens(snapshot.todayTokens.totalTokens))")
@@ -229,7 +230,7 @@ private struct FloatingHUDAgentRow: View {
 
             if snapshot.isDetected {
                 ForEach(snapshot.quotas.prefix(2)) { q in
-                    QuotaBarRow(quota: q, agentColor: snapshot.agent.accentColor, compact: true)
+                    QuotaBarRow(quota: q, agentColor: desc.accentColor, compact: true)
                 }
             } else {
                 Text("未检测到日志")

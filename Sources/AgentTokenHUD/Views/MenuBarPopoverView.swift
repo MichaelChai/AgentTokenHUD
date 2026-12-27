@@ -66,7 +66,7 @@ private struct PopoverScrollBody: View {
 
                 ConversationsSectionView(store: store)
 
-                DailyTrendChartSection(points: store.dailySeries)
+                DailyTrendChartSection(points: store.dailySeries, agents: store.agents)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(14)
@@ -217,7 +217,7 @@ private struct SummaryMetricTile: View {
 
 private struct AgentQuotasSectionView: View {
     let agents: [AgentSnapshot]
-    let onReorderAgents: ([AgentKind]) -> Void
+    let onReorderAgents: ([AgentID]) -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -245,10 +245,10 @@ private struct AgentQuotasSectionView: View {
                 .reorderContainer(for: AgentSnapshot.self) { difference in
                     var ids = agents.map(\.agent)
                     let moving = Set(difference.sources)
-                    var extracted: [AgentKind] = []
-                    ids.removeAll { kind in
-                        guard moving.contains(kind) else { return false }
-                        extracted.append(kind)
+                    var extracted: [AgentID] = []
+                    ids.removeAll { id in
+                        guard moving.contains(id) else { return false }
+                        extracted.append(id)
                         return true
                     }
                     switch difference.destination.position {
@@ -275,9 +275,12 @@ private struct AgentQuotaCardView: View {
     let snapshot: AgentSnapshot
 
     var body: some View {
+        let desc = snapshot.descriptor
+        let accent = desc.accentColor
+
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
-                AgentPillBadge(agent: snapshot.agent)
+                AgentPillBadge(descriptor: desc)
 
                 if let plan = snapshot.planLabel, !plan.isEmpty {
                     Text(plan)
@@ -297,10 +300,10 @@ private struct AgentQuotaCardView: View {
                         Text(TokenFormatter.speed(tps))
                             .font(.caption2.weight(.semibold).monospacedDigit())
                     }
-                    .foregroundStyle(snapshot.agent.accentColor)
+                    .foregroundStyle(accent)
                 }
 
-                if let url = snapshot.agent.dashboardURL {
+                if let url = desc.dashboardURL {
                     Button {
                         NSWorkspace.shared.open(url)
                     } label: {
@@ -312,7 +315,7 @@ private struct AgentQuotaCardView: View {
                     .help("在浏览器打开官方用量页面")
                 }
 
-                if snapshot.agent == .grokBuild, let legacyURL = snapshot.agent.legacyDashboardURL {
+                if let legacyURL = desc.legacyDashboardURL {
                     Button {
                         NSWorkspace.shared.open(legacyURL)
                     } label: {
@@ -335,7 +338,7 @@ private struct AgentQuotaCardView: View {
             } else {
                 VStack(spacing: 7) {
                     ForEach(snapshot.quotas) { q in
-                        QuotaBarRow(quota: q, agentColor: snapshot.agent.accentColor)
+                        QuotaBarRow(quota: q, agentColor: accent)
                     }
                 }
 
@@ -351,7 +354,7 @@ private struct AgentQuotaCardView: View {
         .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 10))
         .overlay(
             RoundedRectangle(cornerRadius: 10)
-                .strokeBorder(snapshot.agent.accentColor.opacity(0.18), lineWidth: 0.75)
+                .strokeBorder(accent.opacity(0.18), lineWidth: 0.75)
         )
     }
 }
@@ -384,7 +387,10 @@ private struct ConversationsSectionView: View {
                 store.timeFilter = newFilter
             }
 
-            AgentFilterBarView(selectedAgent: store.selectedAgent) { newAgent in
+            AgentFilterBarView(
+                descriptors: store.agents.map(\.descriptor),
+                selectedAgent: store.selectedAgent
+            ) { newAgent in
                 store.selectedAgent = newAgent
             }
 
@@ -448,20 +454,26 @@ private struct TimeFilterBarView: View {
 }
 
 private struct AgentFilterBarView: View {
-    let selectedAgent: AgentKind?
-    let onSelect: (AgentKind?) -> Void
+    let descriptors: [AgentDescriptor]
+    let selectedAgent: AgentID?
+    let onSelect: (AgentID?) -> Void
 
     var body: some View {
-        HStack(spacing: 4) {
-            AgentFilterChip(title: "全部", accent: .accentColor, isSelected: selectedAgent == nil) {
-                onSelect(nil)
-            }
-            ForEach(AgentKind.allCases) { kind in
-                AgentFilterChip(title: kind.displayName, accent: kind.accentColor, isSelected: selectedAgent == kind) {
-                    onSelect(kind)
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 4) {
+                AgentFilterChip(title: "全部", accent: .accentColor, isSelected: selectedAgent == nil) {
+                    onSelect(nil)
+                }
+                ForEach(descriptors) { desc in
+                    AgentFilterChip(
+                        title: desc.displayName,
+                        accent: desc.accentColor,
+                        isSelected: selectedAgent == desc.id
+                    ) {
+                        onSelect(desc.id)
+                    }
                 }
             }
-            Spacer()
         }
     }
 }
@@ -671,6 +683,28 @@ private struct DetailStatChip: View {
 
 private struct DailyTrendChartSection: View {
     let points: [DailyUsagePoint]
+    let agents: [AgentSnapshot]
+
+    private var chartDomainAndRange: (domain: [String], range: [Color]) {
+        var seen = Set<String>()
+        var domain: [String] = []
+        var range: [Color] = []
+        for snap in agents {
+            let name = snap.descriptor.displayName
+            if seen.insert(name).inserted {
+                domain.append(name)
+                range.append(snap.descriptor.accentColor)
+            }
+        }
+        for pt in points {
+            let desc = pt.agent.descriptor
+            if seen.insert(desc.displayName).inserted {
+                domain.append(desc.displayName)
+                range.append(desc.accentColor)
+            }
+        }
+        return (domain, range)
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -686,6 +720,7 @@ private struct DailyTrendChartSection: View {
                     .padding(.vertical, 16)
                     .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 8))
             } else {
+                let scale = chartDomainAndRange
                 Chart(points) { point in
                     BarMark(
                         x: .value("日期", shortDayLabel(point.dayKey)),
@@ -694,11 +729,7 @@ private struct DailyTrendChartSection: View {
                     .foregroundStyle(by: .value("Agent", point.agent.displayName))
                     .cornerRadius(2)
                 }
-                .chartForegroundStyleScale([
-                    AgentKind.antigravity.displayName: AgentKind.antigravity.accentColor,
-                    AgentKind.codex.displayName: AgentKind.codex.accentColor,
-                    AgentKind.grokBuild.displayName: AgentKind.grokBuild.accentColor
-                ])
+                .chartForegroundStyleScale(domain: scale.domain, range: scale.range)
                 .chartYAxis {
                     AxisMarks(position: .leading) { val in
                         AxisGridLine()

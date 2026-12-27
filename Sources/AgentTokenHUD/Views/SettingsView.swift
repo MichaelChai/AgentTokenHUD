@@ -19,8 +19,12 @@ public struct SettingsView: View {
             Tab("Agent 与额度", systemImage: "slider.horizontal.3") {
                 AgentsSettingsTab(store: store)
             }
+
+            Tab("模型与插件", systemImage: "puzzlepiece.extension") {
+                CatalogAndPluginsSettingsTab(store: store)
+            }
         }
-        .frame(width: 500, height: 480)
+        .frame(width: 520, height: 500)
         .padding(12)
     }
 }
@@ -148,5 +152,94 @@ private struct BudgetInputRow: View {
                 .multilineTextAlignment(.trailing)
                 .frame(width: 110)
         }
+    }
+}
+
+private struct CatalogAndPluginsSettingsTab: View {
+    @Bindable var store: UsageStore
+    @State private var isSyncingCatalog = false
+    @State private var syncStatusText: String?
+
+    var body: some View {
+        let summary = ModelCatalogService.shared.catalogSummary()
+        let dynamicDescriptors = AgentRegistry.shared.allDescriptors().filter { !$0.isBuiltIn }
+
+        Form {
+            Section("4 层动态模型目录（ModelCatalogService）") {
+                Toggle("每日后台静默同步 LiteLLM 开源模型价格库", isOn: $store[setting: \.enableRemoteModelCatalog])
+                TextField("自定义模型库 URL（留空使用 LiteLLM 官方源）", text: $store[setting: \.customModelCatalogURL])
+
+                HStack(spacing: 12) {
+                    Text("客户端缓存：\(summary.clientModelCount) 项")
+                    Text("LiteLLM：\(summary.liteLLMModelCount) 项")
+                    Text("用户覆写：\(summary.userOverrideCount) 项")
+                }
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(.secondary)
+
+                HStack {
+                    Button {
+                        isSyncingCatalog = true
+                        syncStatusText = nil
+                        Task { @MainActor in
+                            let ok = await store.syncRemoteModelCatalogNow()
+                            isSyncingCatalog = false
+                            syncStatusText = ok ? "模型库已更新" : "同步失败（已保持本地离线兜底）"
+                        }
+                    } label: {
+                        Text(isSyncingCatalog ? "正在同步…" : "立即同步模型库")
+                    }
+                    .disabled(isSyncingCatalog || !store.settings.enableRemoteModelCatalog)
+
+                    Button("打开覆写目录") {
+                        store.openModelOverridesDirectoryInFinder()
+                    }
+
+                    if let syncStatusText {
+                        Text(syncStatusText)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+
+            Section("声明式 JSONL 与外部脚本插件") {
+                Toggle("允许运行外部插件脚本（*.plugin.json）", isOn: $store[setting: \.enableExternalScriptPlugins])
+                Text("安全边界：默认关闭。仅当您信任 ~/.config/agenttokenhud/providers/ 下的脚本时才开启；单次执行超时上限 8 秒。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
+                HStack {
+                    Text("扩展目录：\(store.settings.resolvedProvidersDirectory.path)")
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Spacer()
+                    Button("在访达中打开") {
+                        store.openProvidersDirectoryInFinder()
+                    }
+                }
+
+                if !dynamicDescriptors.isEmpty {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("已加载模板与扩展（未检测到本机日志的内置模板自动隐藏）：")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                        ForEach(dynamicDescriptors) { desc in
+                            HStack(spacing: 6) {
+                                AgentPillBadge(descriptor: desc, compact: true)
+                                Text(desc.displayName)
+                                    .font(.caption)
+                                Text("(\(desc.id.rawValue))")
+                                    .font(.caption2.monospaced())
+                                    .foregroundStyle(.tertiary)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .formStyle(.grouped)
     }
 }

@@ -7,6 +7,8 @@ public enum MetricsAggregator {
     public static func buildSnapshot(
         from results: [ProviderCollectResult],
         settings: MonitorSettings,
+        registry: AgentRegistry = .shared,
+        catalog: ModelCatalogService = .shared,
         now: Date = Date(),
         calendar: Calendar = .current
     ) -> MonitorSnapshot {
@@ -14,18 +16,38 @@ public enum MetricsAggregator {
         var allDailyPoints: [DailyUsagePoint] = []
 
         for result in results {
-            let snap = buildAgentSnapshot(result: result, settings: settings, now: now, calendar: calendar)
+            let descriptor = result.descriptor ?? registry.descriptor(for: result.agent)
+            if descriptor.hideWhenNotDetected && !result.isDetected && result.sessions.isEmpty && result.turns.isEmpty {
+                continue
+            }
+            let snap = buildAgentSnapshot(
+                result: result,
+                descriptor: descriptor,
+                settings: settings,
+                catalog: catalog,
+                now: now,
+                calendar: calendar
+            )
             agentSnapshots.append(snap)
-            allDailyPoints.append(contentsOf: buildDailySeries(turns: result.turns, agent: result.agent, now: now, calendar: calendar))
+            allDailyPoints.append(contentsOf: buildDailySeries(
+                turns: result.turns,
+                agent: result.agent,
+                catalog: catalog,
+                now: now,
+                calendar: calendar
+            ))
         }
 
-        // Preserve user-customized AgentKind order (falling back to default order for any missing agent)
+        // Preserve user-customized AgentID order (falling back to registry/result order for newly discovered agents)
         var order = settings.agentOrder
-        for kind in AgentKind.allCases where !order.contains(kind) {
-            order.append(kind)
+        for id in registry.allIDs() where !order.contains(id) {
+            order.append(id)
+        }
+        for snap in agentSnapshots where !order.contains(snap.agent) {
+            order.append(snap.agent)
         }
         agentSnapshots.sort { a, b in
-            (order.firstIndex(of: a.agent) ?? 99) < (order.firstIndex(of: b.agent) ?? 99)
+            (order.firstIndex(of: a.agent) ?? Int.max) < (order.firstIndex(of: b.agent) ?? Int.max)
         }
 
         return MonitorSnapshot(
@@ -37,7 +59,9 @@ public enum MetricsAggregator {
 
     private static func buildAgentSnapshot(
         result: ProviderCollectResult,
+        descriptor: AgentDescriptor,
         settings: MonitorSettings,
+        catalog: ModelCatalogService,
         now: Date,
         calendar: Calendar
     ) -> AgentSnapshot {
@@ -71,7 +95,7 @@ public enum MetricsAggregator {
         var lastHourTokens = 0
 
         for turn in result.turns {
-            let cost = PricingTable.estimateCostUSD(tokens: turn.tokens, modelName: turn.modelName, agent: result.agent)
+            let cost = catalog.estimateCostUSD(tokens: turn.tokens, modelName: turn.modelName, agentId: result.agent.rawValue)
             if turn.timestamp >= startOfToday {
                 todayTokens = todayTokens + turn.tokens
                 todayCost += cost
@@ -95,6 +119,7 @@ public enum MetricsAggregator {
 
         let quotas = buildQuotas(
             agent: result.agent,
+            descriptor: descriptor,
             signals: result.quotaSignals,
             settings: settings,
             fiveHourTokens: fiveHourTokens.totalTokens,
@@ -115,6 +140,7 @@ public enum MetricsAggregator {
 
         return AgentSnapshot(
             agent: result.agent,
+            descriptor: descriptor,
             isDetected: result.isDetected,
             planLabel: result.planLabel,
             statusNote: result.statusNote,
@@ -132,7 +158,8 @@ public enum MetricsAggregator {
     }
 
     private static func buildQuotas(
-        agent: AgentKind,
+        agent: AgentID,
+        descriptor: AgentDescriptor,
         signals: [ProviderQuotaSignal],
         settings: MonitorSettings,
         fiveHourTokens: Int,
@@ -151,8 +178,8 @@ public enum MetricsAggregator {
             signals.first(where: { $0.windowType == type })
         }
 
-        // 1) 5-Hour Window (Antigravity & Codex; Grok Build has no 5h window)
-        if agent == .antigravity || agent == .codex {
+        // 1) 5-Hour Window (driven by AgentDescriptor.supportsFiveHourWindow or an explicit signal)
+        if descriptor.supportsFiveHourWindow || signal(for: .fiveHour) != nil {
             if let sig = signal(for: .fiveHour) {
                 let projected = projectExhaustion(
                     usedPercent: sig.usedPercent,
@@ -174,8 +201,7 @@ public enum MetricsAggregator {
                     note: sig.note
                 ))
             } else {
-                let budget = (agent == .antigravity && settings.antigravity5hBudgetTokens > 0)
-                    ? settings.antigravity5hBudgetTokens : nil
+                let budget = settings.budget(for: agent, window: .fiveHour)
                 let usedPct = budget.map { min(100.0, Double(fiveHourTokens) / Double($0) * 100.0) }
                 let projected = projectExhaustionFromBudget(
                     usedTokens: fiveHourTokens,
@@ -214,18 +240,11 @@ public enum MetricsAggregator {
                 localCostUSD: weekCost,
                 source: sig.source,
                 projectedExhaustionAt: projected,
+                sampledAt: sig.sampledAt,
                 note: sig.note
             ))
         } else {
-            let budget: Int?
-            switch agent {
-            case .antigravity:
-                budget = settings.antigravityWeeklyBudgetTokens > 0 ? settings.antigravityWeeklyBudgetTokens : nil
-            case .grokBuild:
-                budget = settings.grokWeeklyBudgetTokens > 0 ? settings.grokWeeklyBudgetTokens : nil
-            case .codex:
-                budget = nil
-            }
+            let budget = settings.budget(for: agent, window: .weekly)
             let usedPct = budget.map { min(100.0, Double(weekTokens) / Double($0) * 100.0) }
             let projected = projectExhaustionFromBudget(
                 usedTokens: weekTokens,
@@ -233,9 +252,10 @@ public enum MetricsAggregator {
                 tokensPerHourBurnRate: tokensPerHourBurnRate,
                 now: now
             )
+            let weeklySuffix: String? = (agent == .grokBuild && settings.grokPlanMode == .xSubscriptionWeekly) ? "X 订阅池" : nil
             windows.append(QuotaWindow(
                 windowType: .weekly,
-                labelSuffix: agent == .grokBuild && settings.grokPlanMode == .xSubscriptionWeekly ? "X 订阅池" : nil,
+                labelSuffix: weeklySuffix,
                 usedPercent: usedPct,
                 resetsAt: nil,
                 localTokensInWindow: weekTokens,
@@ -246,38 +266,34 @@ public enum MetricsAggregator {
             ))
         }
 
-        // 3) Monthly Window (Prominent for legacy Cursor monthly plans & universal monthly rollup)
+        // 3) Monthly Window
+        let monthlyBudget = settings.budget(for: agent, window: .monthly)
         if let sig = signal(for: .monthly) {
-            windows.append(QuotaWindow(
+            let monthlyWindow = QuotaWindow(
                 windowType: .monthly,
                 labelSuffix: sig.labelSuffix,
                 usedPercent: sig.usedPercent,
                 resetsAt: sig.resetsAt ?? monthNextReset,
                 localTokensInWindow: monthTokens,
-                localBudgetTokens: settings.grokMonthlyBudgetTokens > 0 ? settings.grokMonthlyBudgetTokens : nil,
+                localBudgetTokens: monthlyBudget,
                 localCostUSD: monthCost,
                 source: sig.source,
                 sampledAt: sig.sampledAt,
                 note: sig.note
-            ))
-        } else {
-            let budget: Int?
-            let suffix: String?
-            switch agent {
-            case .antigravity:
-                budget = settings.antigravityMonthlyBudgetTokens > 0 ? settings.antigravityMonthlyBudgetTokens : nil
-                suffix = nil
-            case .codex:
-                budget = settings.codexMonthlyBudgetTokens > 0 ? settings.codexMonthlyBudgetTokens : nil
-                suffix = nil
-            case .grokBuild:
-                budget = settings.grokMonthlyBudgetTokens > 0 ? settings.grokMonthlyBudgetTokens : nil
-                suffix = settings.grokPlanMode == .legacyCursorMonthly ? "每月\(settings.grokBillingCycleDay)日重置" : nil
+            )
+            if shouldPrioritizeMonthly(agent: agent, descriptor: descriptor, settings: settings) {
+                windows.insert(monthlyWindow, at: 0)
+            } else {
+                windows.append(monthlyWindow)
             }
-            let usedPct = budget.map { min(100.0, Double(monthTokens) / Double($0) * 100.0) }
+        } else {
+            let suffix: String? = (agent == .grokBuild && settings.grokPlanMode == .legacyCursorMonthly)
+                ? "每月\(settings.grokBillingCycleDay)日重置"
+                : nil
+            let usedPct = monthlyBudget.map { min(100.0, Double(monthTokens) / Double($0) * 100.0) }
             let projected = projectExhaustionFromBudget(
                 usedTokens: monthTokens,
-                budgetTokens: budget,
+                budgetTokens: monthlyBudget,
                 tokensPerHourBurnRate: tokensPerHourBurnRate,
                 now: now
             )
@@ -287,14 +303,13 @@ public enum MetricsAggregator {
                 usedPercent: usedPct,
                 resetsAt: monthNextReset,
                 localTokensInWindow: monthTokens,
-                localBudgetTokens: budget,
+                localBudgetTokens: monthlyBudget,
                 localCostUSD: monthCost,
-                source: budget != nil ? .localBudget : .localRollupOnly,
+                source: monthlyBudget != nil ? .localBudget : .localRollupOnly,
                 projectedExhaustionAt: projected
             )
 
-            // For legacy Cursor monthly plan, put Monthly FIRST so it's the primary quota card!
-            if agent == .grokBuild && settings.grokPlanMode == .legacyCursorMonthly {
+            if shouldPrioritizeMonthly(agent: agent, descriptor: descriptor, settings: settings) {
                 windows.insert(monthlyWindow, at: 0)
             } else {
                 windows.append(monthlyWindow)
@@ -302,6 +317,17 @@ public enum MetricsAggregator {
         }
 
         return windows
+    }
+
+    private static func shouldPrioritizeMonthly(
+        agent: AgentID,
+        descriptor: AgentDescriptor,
+        settings: MonitorSettings
+    ) -> Bool {
+        if agent == .grokBuild {
+            return settings.grokPlanMode == .legacyCursorMonthly
+        }
+        return !descriptor.supportsFiveHourWindow && descriptor.defaultBillingCycle == .customMonthlyDay
     }
 
     /// Estimates exhaustion time when we know official `usedPercent` + local tokens in the window + recent burn rate.
@@ -315,7 +341,6 @@ public enum MetricsAggregator {
               localTokensInWindow > 0, tokensPerHourBurnRate > 1_000 else {
             return nil
         }
-        // Estimated implied total capacity of this quota window from observed local tokens / usedPercent
         let impliedTotalCapacity = Double(localTokensInWindow) / (used / 100.0)
         let remainingTokens = max(0, impliedTotalCapacity - Double(localTokensInWindow))
         let hoursRemaining = remainingTokens / tokensPerHourBurnRate
@@ -339,7 +364,8 @@ public enum MetricsAggregator {
 
     private static func buildDailySeries(
         turns: [TurnUsageEvent],
-        agent: AgentKind,
+        agent: AgentID,
+        catalog: ModelCatalogService,
         now: Date,
         calendar: Calendar
     ) -> [DailyUsagePoint] {
@@ -357,7 +383,7 @@ public enum MetricsAggregator {
             let key = DateParsing.localDayKey(for: turn.timestamp, calendar: calendar)
             guard var entry = buckets[key] else { continue }
             entry.tokens = entry.tokens + turn.tokens
-            entry.cost += PricingTable.estimateCostUSD(tokens: turn.tokens, modelName: turn.modelName, agent: agent)
+            entry.cost += catalog.estimateCostUSD(tokens: turn.tokens, modelName: turn.modelName, agentId: agent.rawValue)
             buckets[key] = entry
         }
 

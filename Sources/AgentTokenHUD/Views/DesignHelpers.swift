@@ -1,14 +1,37 @@
 import AgentTokenCore
 import SwiftUI
 
-extension AgentKind {
-    var accentColor: Color {
-        switch self {
-        case .antigravity: return Color(red: 0.28, green: 0.56, blue: 0.98)
-        case .codex: return Color(red: 0.16, green: 0.74, blue: 0.52)
-        case .grokBuild: return Color(red: 0.95, green: 0.56, blue: 0.22)
+extension Color {
+    /// Parses a `#RRGGBB` or `RRGGBB` hex string into a SwiftUI `Color`.
+    init(hex: String, fallback: Color = .accentColor) {
+        let cleaned = hex.trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "#"))
+        guard cleaned.count == 6, let rgb = UInt64(cleaned, radix: 16) else {
+            self = fallback
+            return
         }
+        let r = Double((rgb >> 16) & 0xFF) / 255.0
+        let g = Double((rgb >> 8) & 0xFF) / 255.0
+        let b = Double(rgb & 0xFF) / 255.0
+        self = Color(red: r, green: g, blue: b)
     }
+}
+
+extension AgentDescriptor {
+    var accentColor: Color {
+        Color(hex: accentHex)
+    }
+}
+
+extension AgentID {
+    var descriptor: AgentDescriptor {
+        AgentRegistry.shared.descriptor(for: self)
+    }
+
+    var displayName: String { descriptor.displayName }
+    var shortName: String { descriptor.shortName }
+    var symbolName: String { descriptor.symbolName }
+    var accentColor: Color { descriptor.accentColor }
 }
 
 enum ThemeHelpers {
@@ -27,20 +50,30 @@ enum ThemeHelpers {
 }
 
 struct AgentPillBadge: View {
-    let agent: AgentKind
+    let descriptor: AgentDescriptor
     var compact: Bool = false
+
+    init(descriptor: AgentDescriptor, compact: Bool = false) {
+        self.descriptor = descriptor
+        self.compact = compact
+    }
+
+    init(agent: AgentID, compact: Bool = false) {
+        self.descriptor = agent.descriptor
+        self.compact = compact
+    }
 
     var body: some View {
         HStack(spacing: 4) {
-            Image(systemName: agent.symbolName)
+            Image(systemName: descriptor.symbolName)
                 .font(.system(size: compact ? 9 : 10, weight: .semibold))
-            Text(compact ? agent.shortName : agent.displayName)
+            Text(compact ? descriptor.shortName : descriptor.displayName)
                 .font(.system(size: compact ? 10 : 11, weight: .semibold))
         }
-        .foregroundStyle(agent.accentColor)
+        .foregroundStyle(descriptor.accentColor)
         .padding(.horizontal, compact ? 5 : 7)
         .padding(.vertical, 2)
-        .background(agent.accentColor.opacity(0.14), in: Capsule())
+        .background(descriptor.accentColor.opacity(0.14), in: Capsule())
     }
 }
 

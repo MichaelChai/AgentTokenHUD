@@ -1,6 +1,6 @@
 import Foundation
 
-public struct ProviderQuotaSignal: Sendable, Equatable {
+public struct ProviderQuotaSignal: Codable, Sendable, Equatable {
     public var windowType: QuotaWindowType
     public var labelSuffix: String?
     public var usedPercent: Double?
@@ -29,7 +29,8 @@ public struct ProviderQuotaSignal: Sendable, Equatable {
 }
 
 public struct ProviderCollectResult: Sendable {
-    public var agent: AgentKind
+    public var agent: AgentID
+    public var descriptor: AgentDescriptor?
     public var isDetected: Bool
     public var planLabel: String?
     public var statusNote: String?
@@ -38,7 +39,8 @@ public struct ProviderCollectResult: Sendable {
     public var quotaSignals: [ProviderQuotaSignal]
 
     public init(
-        agent: AgentKind,
+        agent: AgentID,
+        descriptor: AgentDescriptor? = nil,
         isDetected: Bool,
         planLabel: String? = nil,
         statusNote: String? = nil,
@@ -47,6 +49,7 @@ public struct ProviderCollectResult: Sendable {
         quotaSignals: [ProviderQuotaSignal] = []
     ) {
         self.agent = agent
+        self.descriptor = descriptor
         self.isDetected = isDetected
         self.planLabel = planLabel
         self.statusNote = statusNote
@@ -57,6 +60,12 @@ public struct ProviderCollectResult: Sendable {
 }
 
 public protocol AgentProvider: Sendable {
-    var agentKind: AgentKind { get }
+    var agentID: AgentID { get }
+    var descriptor: AgentDescriptor { get }
+    func watchedPaths(for settings: MonitorSettings) -> [String]
     func collect(settings: MonitorSettings, now: Date) async -> ProviderCollectResult
+}
+
+public extension AgentProvider {
+    func watchedPaths(for settings: MonitorSettings) -> [String] { [] }
 }

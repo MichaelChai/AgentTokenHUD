@@ -1,13 +1,21 @@
 import Foundation
 import SQLite3
 
-/// Strictly read-only local monitor for Grok Build (formerly Cursor):
-/// 1. Grok Build TUI logs (`~/.grok/sessions/**/updates.jsonl`)
-/// 2. Legacy / bridged Cursor Desktop SQLite (`state.vscdb` -> `cursorDiskKV` `composerData:*` / `bubbleId:*`)
-/// 3. Grok Build Desktop daemon metadata (`~/.grok/agent-host-daemon/sessions/*/session.sqlite`)
-/// 4. Optional official Cursor/Grok Build Teams Admin API (when user supplies an Admin API Key)
+/// Strictly read-only specialized SQLite adapter for Grok Build (formerly Cursor):
+/// 1. Legacy / bridged Cursor Desktop SQLite (`state.vscdb` -> `cursorDiskKV` `composerData:*` / `bubbleId:*`)
+/// 2. Grok Build Desktop daemon metadata (`~/.grok/agent-host-daemon/sessions/*/session.sqlite`)
+/// 3. Optional official Cursor/Grok Build Teams Admin API (when user supplies an Admin API Key)
+/// Note: Grok Build TUI (`~/.grok/sessions/**/updates.jsonl`) is handled by the declarative `grok-tui` template.
 public actor GrokBuildProvider: AgentProvider {
-    public nonisolated let agentKind: AgentKind = .grokBuild
+    public nonisolated let agentID: AgentID = .grokBuild
+    public nonisolated let descriptor: AgentDescriptor = .grokBuild
+
+    public nonisolated func watchedPaths(for settings: MonitorSettings) -> [String] {
+        [
+            settings.resolvedGrokRootDir.path,
+            settings.resolvedCursorStateDB.deletingLastPathComponent().path
+        ]
+    }
 
     private struct CachedSQLiteResult {
         var mtime: Date
@@ -46,22 +54,14 @@ public actor GrokBuildProvider: AgentProvider {
         var mergedSessions: [String: ConversationSession] = [:]
         var allTurns: [TurnUsageEvent] = []
 
-        // 1) Grok Build TUI (`~/.grok/sessions/**/updates.jsonl`)
-        let tuiSessionsDir = grokRoot.appendingPathComponent("sessions", isDirectory: true)
-        if fm.fileExists(atPath: tuiSessionsDir.path) {
-            let tuiParsed = scanTUISessions(in: tuiSessionsDir, now: now)
-            for s in tuiParsed.sessions { mergedSessions[s.id] = s }
-            allTurns.append(contentsOf: tuiParsed.turns)
-        }
-
-        // 2) Cursor / Grok Build Desktop `state.vscdb` (strictly read-only!)
+        // 1) Cursor / Grok Build Desktop `state.vscdb` (strictly read-only!)
         if hasCursorDB {
             let dbParsed = readCursorStateDBIfChanged(at: cursorDB, now: now)
             for s in dbParsed.sessions { mergedSessions[s.id] = s }
             allTurns.append(contentsOf: dbParsed.turns)
         }
 
-        // 3) Grok Build Desktop daemon sessions (`~/.grok/agent-host-daemon/sessions/*/session.sqlite`)
+        // 2) Grok Build Desktop daemon sessions (`~/.grok/agent-host-daemon/sessions/*/session.sqlite`)
         let daemonSessionsDir = grokRoot.appendingPathComponent("agent-host-daemon/sessions", isDirectory: true)
         if fm.fileExists(atPath: daemonSessionsDir.path) {
             let daemonSessions = scanDaemonSessions(in: daemonSessionsDir, now: now)
@@ -459,11 +459,12 @@ public actor GrokBuildProvider: AgentProvider {
             let last = acc.lastActivityAt ?? meta?.updatedAt ?? start
             let avgSpeed = acc.speeds.isEmpty ? nil : acc.speeds.reduce(0, +) / Double(acc.speeds.count)
 
+            let displayModel = PricingTable.formatModelDisplayName(model, agent: .grokBuild)
             sessions.append(ConversationSession(
                 id: "grokBuild:\(compId)",
                 agent: .grokBuild,
                 title: meta?.title ?? "Grok Build \(String(compId.prefix(8)))",
-                modelName: model,
+                modelName: displayModel,
                 startedAt: start,
                 lastActivityAt: last,
                 tokens: acc.tokens,

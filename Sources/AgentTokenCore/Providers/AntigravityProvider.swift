@@ -1,8 +1,14 @@
 import Foundation
+import os
 
 /// Parses Google Antigravity local conversation transcripts and optionally queries read-only `agy usage --json`.
 public actor AntigravityProvider: AgentProvider {
-    public nonisolated let agentKind: AgentKind = .antigravity
+    public nonisolated let agentID: AgentID = .antigravity
+    public nonisolated let descriptor: AgentDescriptor = .antigravity
+
+    public nonisolated func watchedPaths(for settings: MonitorSettings) -> [String] {
+        [settings.resolvedAntigravityBrainDir.path]
+    }
 
     private struct CachedFileState {
         var mtime: Date
@@ -13,19 +19,69 @@ public actor AntigravityProvider: AgentProvider {
         var hasUserRequestWrapper: Bool
     }
 
-    private struct CachedCLIQuota {
+    private struct CachedCLIQuota: Codable, Sendable {
         var fetchedAt: Date
         var planLabel: String?
         var signals: [ProviderQuotaSignal]
         var note: String?
+        var isFailure: Bool
+
+        init(
+            fetchedAt: Date,
+            planLabel: String?,
+            signals: [ProviderQuotaSignal],
+            note: String?,
+            isFailure: Bool = false
+        ) {
+            self.fetchedAt = fetchedAt
+            self.planLabel = planLabel
+            self.signals = signals
+            self.note = note
+            self.isFailure = isFailure
+        }
     }
 
     private var fileCache: [String: CachedFileState] = [:]
     private var observedCompletionTimes: [String: Date] = [:]
     private var hasCompletedInitialScan = false
-    private var cliQuotaCache: CachedCLIQuota?
 
-    public init() {}
+    private var cliQuotaCache: CachedCLIQuota?
+    private var lastGoodCLIQuota: CachedCLIQuota?
+    private var hasLoadedDiskQuotaCache = false
+    private var inFlightCLITask: Task<CachedCLIQuota?, Never>?
+    private var onAsyncQuotaUpdated: (@Sendable () -> Void)?
+
+    private let quotaCacheURL: URL
+    private let cliRunner: (@Sendable (String) async -> String?)?
+    private let successTTLSeconds: TimeInterval
+    private let failureRetrySeconds: TimeInterval
+
+    public static let defaultQuotaCacheURL: URL = FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent("Library/Application Support/AgentTokenHUD/agy_quota_cache.json")
+
+    public init(
+        quotaCacheURL: URL = AntigravityProvider.defaultQuotaCacheURL,
+        successTTLSeconds: TimeInterval = 180,
+        failureRetrySeconds: TimeInterval = 25,
+        cliRunner: (@Sendable (String) async -> String?)? = nil
+    ) {
+        self.quotaCacheURL = quotaCacheURL
+        self.successTTLSeconds = successTTLSeconds
+        self.failureRetrySeconds = failureRetrySeconds
+        self.cliRunner = cliRunner
+    }
+
+    public func setAsyncQuotaUpdateHandler(_ handler: (@Sendable () -> Void)?) {
+        self.onAsyncQuotaUpdated = handler
+    }
+
+    /// Awaits any currently running `agy usage --json` fetch (or starts one if stale) so headless CLI `--snapshot`
+    /// can print fresh official quota before exiting, while GUI startup remains instant and non-blocking.
+    public func ensureFreshCLIQuota(settings: MonitorSettings, now: Date = Date()) async {
+        guard settings.enableAgyCLIQuota else { return }
+        loadDiskQuotaCacheIfNeeded()
+        _ = await resolveCLIQuota(settings: settings, now: now, waitForFetch: true)
+    }
 
     public func collect(settings: MonitorSettings, now: Date = Date()) async -> ProviderCollectResult {
         let brainDir = settings.resolvedAntigravityBrainDir
@@ -105,13 +161,13 @@ public actor AntigravityProvider: AgentProvider {
 
         sessions.sort { $0.lastActivityAt > $1.lastActivityAt }
 
-        // Optional read-only `agy usage --json` (Plan A)
+        // Optional read-only `agy usage --json` (Plan A — non-blocking, single-flight, stale-while-revalidate)
         var quotaSignals: [ProviderQuotaSignal] = []
         var planLabel: String?
         var statusNote: String? = "思考消耗已计入 Output（无单独拆分字段）"
 
         if settings.enableAgyCLIQuota {
-            if let cliResult = await fetchCLIQuotaIfNeeded(settings: settings, now: now) {
+            if let cliResult = await resolveCLIQuota(settings: settings, now: now, waitForFetch: false) {
                 quotaSignals = cliResult.signals
                 planLabel = cliResult.planLabel
                 if let note = cliResult.note {
@@ -124,6 +180,7 @@ public actor AntigravityProvider: AgentProvider {
 
         return ProviderCollectResult(
             agent: .antigravity,
+            descriptor: descriptor,
             isDetected: true,
             planLabel: planLabel,
             statusNote: statusNote,
@@ -373,7 +430,8 @@ public actor AntigravityProvider: AgentProvider {
             )
         }
 
-        let finalModel = PricingTable.formatModelDisplayName(latestModelRaw.isEmpty ? "Gemini" : latestModelRaw)
+        let rawFinalModel = latestModelRaw.isEmpty ? "Gemini" : latestModelRaw
+        let finalModel = PricingTable.formatModelDisplayName(rawFinalModel, agent: .antigravity)
         let avgSpeed = speedSamples.isEmpty ? nil : speedSamples.reduce(0, +) / Double(speedSamples.count)
 
         let session = ConversationSession(
@@ -390,7 +448,7 @@ public actor AntigravityProvider: AgentProvider {
             speedConfidence: latestSpeedConfidence,
             turnCount: turns.count,
             contextUsedTokens: latestContextUsed,
-            contextWindowLimit: PricingTable.defaultContextLimit(for: finalModel, agent: .antigravity),
+            contextWindowLimit: PricingTable.defaultContextLimit(for: rawFinalModel, agent: .antigravity),
             isActive: false,
             isSubagent: false
         )
@@ -428,49 +486,168 @@ public actor AntigravityProvider: AgentProvider {
         }
     }
 
-    // MARK: - Optional Read-Only `agy usage --json`
+    // MARK: - Optional Read-Only `agy usage --json` (Single-Flight + Stale-While-Revalidate + Disk Cache)
 
-    private func fetchCLIQuotaIfNeeded(settings: MonitorSettings, now: Date) async -> CachedCLIQuota? {
-        if let cache = cliQuotaCache, now.timeIntervalSince(cache.fetchedAt) < 180 {
-            return cache
+    private func loadDiskQuotaCacheIfNeeded() {
+        guard !hasLoadedDiskQuotaCache else { return }
+        hasLoadedDiskQuotaCache = true
+
+        guard let data = try? Data(contentsOf: quotaCacheURL) else { return }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        guard let disk = try? decoder.decode(CachedCLIQuota.self, from: data),
+              !disk.isFailure,
+              !disk.signals.isEmpty else {
+            return
+        }
+        lastGoodCLIQuota = disk
+        if cliQuotaCache == nil {
+            cliQuotaCache = disk
+        }
+    }
+
+    private func saveDiskQuotaCache(_ quota: CachedCLIQuota) {
+        guard !quota.isFailure, !quota.signals.isEmpty else { return }
+        let dir = quotaCacheURL.deletingLastPathComponent()
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        if let data = try? encoder.encode(quota) {
+            try? data.write(to: quotaCacheURL, options: .atomic)
+        }
+    }
+
+    private func resolveCLIQuota(
+        settings: MonitorSettings,
+        now: Date,
+        waitForFetch: Bool
+    ) async -> CachedCLIQuota? {
+        loadDiskQuotaCacheIfNeeded()
+
+        if let cache = cliQuotaCache {
+            let ttl = cache.isFailure ? failureRetrySeconds : successTTLSeconds
+            if now.timeIntervalSince(cache.fetchedAt) < ttl {
+                return cache
+            }
         }
 
-        guard let binary = resolveAgyBinary(customPath: settings.customAgyCLIPath) else {
-            let fallback = CachedCLIQuota(
-                fetchedAt: now,
-                planLabel: nil,
-                signals: [],
-                note: "未检测到 agy CLI（当前使用本地统计；安装 agy 后自动获取官方 5h/周额度）"
+        // Single-flight: reuse any in-flight `agy usage --json` task instead of spawning duplicate 315MB processes!
+        let task: Task<CachedCLIQuota?, Never>
+        if let existing = inFlightCLITask {
+            task = existing
+        } else {
+            guard let binary = resolveAgyBinary(customPath: settings.customAgyCLIPath) else {
+                let fallback = CachedCLIQuota(
+                    fetchedAt: now,
+                    planLabel: nil,
+                    signals: [],
+                    note: "未检测到 agy CLI（当前使用本地统计；安装 agy 后自动获取官方 5h/周额度）",
+                    isFailure: true
+                )
+                cliQuotaCache = fallback
+                return fallback
+            }
+
+            let runner = self.cliRunner
+            let shouldNotify = !waitForFetch
+            let newTask = Task<CachedCLIQuota?, Never> {
+                let output: String?
+                if let runner {
+                    output = await runner(binary)
+                } else {
+                    output = await Self.runReadOnlyAgyUsage(binaryPath: binary)
+                }
+                let completedAt = Date()
+                return self.finishCLIFetch(rawOutput: output, completedAt: completedAt, notifyOnCompletion: shouldNotify)
+            }
+            inFlightCLITask = newTask
+            task = newTask
+        }
+
+        if waitForFetch {
+            return await task.value
+        }
+
+        // Non-blocking GUI path: return last known good quota immediately (stale-while-revalidate),
+        // or show a calm syncing note on very first launch ever — zero UI flicker!
+        if let good = lastGoodCLIQuota {
+            return CachedCLIQuota(
+                fetchedAt: good.fetchedAt,
+                planLabel: good.planLabel,
+                signals: good.signals,
+                note: good.note,
+                isFailure: false
             )
-            cliQuotaCache = fallback
-            return fallback
         }
+        return CachedCLIQuota(
+            fetchedAt: now,
+            planLabel: nil,
+            signals: [],
+            note: "正在后台同步官方 agy 额度…",
+            isFailure: false
+        )
+    }
 
-        let output = await runReadOnlyAgyUsage(binaryPath: binary)
-        guard let output, let data = output.data(using: .utf8),
+    private func finishCLIFetch(
+        rawOutput: String?,
+        completedAt: Date,
+        notifyOnCompletion: Bool
+    ) -> CachedCLIQuota? {
+        inFlightCLITask = nil
+
+        guard let rawOutput,
+              let data = rawOutput.data(using: .utf8),
               let json = try? JSONSerialization.jsonObject(with: data) else {
+            // Preserve last known good official quota on transient timeout/error (never flash back to local fallback!)
+            if let good = lastGoodCLIQuota {
+                let staleRetained = CachedCLIQuota(
+                    fetchedAt: completedAt,
+                    planLabel: good.planLabel,
+                    signals: good.signals,
+                    note: "官方额度同步稍慢，暂展示上次快照（稍后自动重试）",
+                    isFailure: true
+                )
+                cliQuotaCache = staleRetained
+                return staleRetained
+            }
             let errCache = CachedCLIQuota(
-                fetchedAt: now,
+                fetchedAt: completedAt,
                 planLabel: nil,
                 signals: [],
-                note: "已检测到 agy CLI，但本次读取 usage 失败，已降级为本地统计"
+                note: "已检测到 agy CLI，但本次读取 usage 失败，已降级为本地统计（稍后自动重试）",
+                isFailure: true
             )
             cliQuotaCache = errCache
+            if notifyOnCompletion {
+                onAsyncQuotaUpdated?()
+            }
             return errCache
         }
 
-        let parsed = Self.parseAgyUsageJSON(json)
+        let parsed = Self.parseAgyUsageJSON(json, sampledAt: completedAt)
         let result = CachedCLIQuota(
-            fetchedAt: now,
+            fetchedAt: completedAt,
             planLabel: parsed.planLabel,
             signals: parsed.signals,
-            note: parsed.signals.isEmpty ? "agy usage 未返回 5h/周配额字段（可能为 API Key 模式）" : nil
+            note: parsed.signals.isEmpty ? "agy usage 未返回 5h/周配额字段（可能为 API Key 模式）" : nil,
+            isFailure: false
         )
         cliQuotaCache = result
+        if !result.signals.isEmpty {
+            lastGoodCLIQuota = result
+            saveDiskQuotaCache(result)
+        }
+        if notifyOnCompletion {
+            onAsyncQuotaUpdated?()
+        }
         return result
     }
 
     private func resolveAgyBinary(customPath: String) -> String? {
+        if cliRunner != nil {
+            let trimmed = customPath.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? "/usr/local/bin/agy" : trimmed
+        }
         let fm = FileManager.default
         let trimmed = customPath.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmed.isEmpty {
@@ -491,7 +668,7 @@ public actor AntigravityProvider: AgentProvider {
         return nil
     }
 
-    private func runReadOnlyAgyUsage(binaryPath: String) async -> String? {
+    private static func runReadOnlyAgyUsage(binaryPath: String) async -> String? {
         await withCheckedContinuation { continuation in
             DispatchQueue.global(qos: .utility).async {
                 let proc = Process()
@@ -501,17 +678,33 @@ public actor AntigravityProvider: AgentProvider {
                 proc.standardOutput = pipe
                 proc.standardError = FileHandle.nullDevice
 
+                // Drain stdout concurrently on a background queue to avoid any pipe buffer deadlock
+                let dataQueue = DispatchQueue(label: "com.agenttokenhud.agy.stdout")
+                let outputBox = OSAllocatedUnfairLock<Data>(initialState: Data())
+                let readDone = DispatchSemaphore(value: 0)
+                dataQueue.async {
+                    let data = pipe.fileHandleForReading.readDataToEndOfFile()
+                    outputBox.withLock { $0 = data }
+                    readDone.signal()
+                }
+
+                let terminated = DispatchSemaphore(value: 0)
+                proc.terminationHandler = { _ in terminated.signal() }
+
                 do {
                     try proc.run()
                 } catch {
+                    try? pipe.fileHandleForWriting.close()
                     continuation.resume(returning: nil)
                     return
                 }
 
-                let deadline = DispatchTime.now() + .seconds(8)
-                let sem = DispatchSemaphore(value: 0)
-                proc.terminationHandler = { _ in sem.signal() }
-                if sem.wait(timeout: deadline) == .timedOut {
+                // Close parent's write end so EOF is delivered as soon as the child exits
+                try? pipe.fileHandleForWriting.close()
+
+                // Cold-starting the ~315MB `agy` binary + RPC typically takes 7-12s; use a 20s ceiling.
+                let deadline = DispatchTime.now() + .seconds(20)
+                if terminated.wait(timeout: deadline) == .timedOut {
                     proc.terminate()
                     continuation.resume(returning: nil)
                     return
@@ -520,14 +713,15 @@ public actor AntigravityProvider: AgentProvider {
                     continuation.resume(returning: nil)
                     return
                 }
-                let data = pipe.fileHandleForReading.readDataToEndOfFile()
-                continuation.resume(returning: String(data: data, encoding: .utf8))
+                _ = readDone.wait(timeout: .now() + .seconds(2))
+                let rawData = outputBox.withLock { $0 }
+                continuation.resume(returning: String(data: rawData, encoding: .utf8))
             }
         }
     }
 
     /// Flexibly extracts 5-hour & weekly quota windows from `agy usage --json`.
-    public static func parseAgyUsageJSON(_ json: Any) -> (planLabel: String?, signals: [ProviderQuotaSignal]) {
+    public static func parseAgyUsageJSON(_ json: Any, sampledAt: Date? = nil) -> (planLabel: String?, signals: [ProviderQuotaSignal]) {
         var planLabel: String?
         var fiveHourSignal: ProviderQuotaSignal?
         var weeklySignal: ProviderQuotaSignal?
@@ -557,7 +751,8 @@ public actor AntigravityProvider: AgentProvider {
                                 windowType: .fiveHour,
                                 usedPercent: resolvedUsed,
                                 resetsAt: resetDate,
-                                source: .officialCLI
+                                source: .officialCLI,
+                                sampledAt: sampledAt
                             )
                         }
                     } else if label.contains("week") || label.contains("7d") || lowerCtx.contains("week") {
@@ -566,7 +761,8 @@ public actor AntigravityProvider: AgentProvider {
                                 windowType: .weekly,
                                 usedPercent: resolvedUsed,
                                 resetsAt: resetDate,
-                                source: .officialCLI
+                                source: .officialCLI,
+                                sampledAt: sampledAt
                             )
                         }
                     }

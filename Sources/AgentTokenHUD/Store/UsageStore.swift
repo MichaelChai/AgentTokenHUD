@@ -6,11 +6,11 @@ import ServiceManagement
 import UserNotifications
 
 public struct LowestQuotaSummary: Equatable, Sendable {
-    public let agent: AgentKind
+    public let agent: AgentID
     public let windowType: QuotaWindowType
     public let remainingPercent: Double
 
-    public init(agent: AgentKind, windowType: QuotaWindowType, remainingPercent: Double) {
+    public init(agent: AgentID, windowType: QuotaWindowType, remainingPercent: Double) {
         self.agent = agent
         self.windowType = windowType
         self.remainingPercent = remainingPercent
@@ -48,7 +48,7 @@ public final class UsageStore {
 
     // MARK: - Popover Conversation Filters
 
-    public var selectedAgent: AgentKind? = nil {
+    public var selectedAgent: AgentID? = nil {
         didSet {
             if selectedAgent != oldValue { recomputeSessionCaches() }
         }
@@ -135,7 +135,9 @@ public final class UsageStore {
         Task { [weak self] in
             guard let self else { return }
             let snap = await self.engine.refreshNow()
-            self.applySnapshot(snap)
+            if !snap.agents.isEmpty {
+                self.applySnapshot(snap)
+            }
             self.isRefreshing = false
         }
     }
@@ -145,6 +147,27 @@ public final class UsageStore {
         let snap = await engine.refreshNow()
         applySnapshot(snap)
         return snap
+    }
+
+    public func syncRemoteModelCatalogNow() async -> Bool {
+        let ok = await ModelCatalogService.shared.refreshRemoteCatalogIfNeeded(force: true)
+        if ok {
+            _ = await refreshAndReturnSnapshot()
+        }
+        return ok
+    }
+
+    public func openProvidersDirectoryInFinder() {
+        let dir = settings.resolvedProvidersDirectory
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        NSWorkspace.shared.open(dir)
+    }
+
+    public func openModelOverridesDirectoryInFinder() {
+        let dir = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/AgentTokenHUD", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        NSWorkspace.shared.open(dir)
     }
 
     // MARK: - Settings Mutations
@@ -201,12 +224,12 @@ public final class UsageStore {
         updateSettings { $0.hudClickThrough.toggle() }
     }
 
-    public func setAgentOrder(_ newOrder: [AgentKind]) {
+    public func setAgentOrder(_ newOrder: [AgentID]) {
         guard !newOrder.isEmpty else { return }
         // Immediately reorder visible cards for crisp drag-and-drop animation
         var reordered = agents
         reordered.sort { a, b in
-            (newOrder.firstIndex(of: a.agent) ?? 99) < (newOrder.firstIndex(of: b.agent) ?? 99)
+            (newOrder.firstIndex(of: a.agent) ?? Int.max) < (newOrder.firstIndex(of: b.agent) ?? Int.max)
         }
         if reordered != agents {
             agents = reordered
@@ -221,8 +244,9 @@ public final class UsageStore {
     }
 
     public func copySessionSummary(_ session: ConversationSession) {
+        let agentName = AgentRegistry.shared.descriptor(for: session.agent).displayName
         var lines = [
-            "[\(session.agent.displayName)] \(session.title)",
+            "[\(agentName)] \(session.title)",
             "模型: \(session.modelName)",
             "总 Token: \(TokenFormatter.compactTokens(session.tokens.totalTokens)) (新增 \(TokenFormatter.compactTokens(session.tokens.uncachedInput)) / 缓存 \(TokenFormatter.compactTokens(session.tokens.cacheRead)) / 输出 \(TokenFormatter.compactTokens(session.tokens.output)))"
         ]
@@ -395,7 +419,7 @@ public final class UsageStore {
                 if used >= threshold && !alertedQuotaKeys.contains(alertKey) {
                     alertedQuotaKeys.insert(alertKey)
                     sendLocalAlert(
-                        title: "\(agentSnap.agent.displayName) \(q.windowType.label)预警",
+                        title: "\(agentSnap.descriptor.displayName) \(q.windowType.label)预警",
                         body: "已消耗 \(Int(used.rounded()))%（剩余 \(Int((100 - used).rounded()))%），重置倒计时：\(TokenFormatter.countdown(to: q.resetsAt))"
                     )
                 }

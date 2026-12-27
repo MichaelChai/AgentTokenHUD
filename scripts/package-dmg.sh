@@ -3,7 +3,7 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 APP_NAME="AgentTokenHUD"
-VERSION="${VERSION:-1.0.0}"
+VERSION="${VERSION:-2.0.0}"
 OUT_DIR="${ROOT_DIR}/dist"
 APP_BUNDLE="${OUT_DIR}/${APP_NAME}.app"
 DMG_NAME="${APP_NAME}-${VERSION}-arm64.dmg"

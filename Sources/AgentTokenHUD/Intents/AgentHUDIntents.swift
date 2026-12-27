@@ -23,28 +23,114 @@ public enum HUDModeAppEnum: String, AppEnum {
     }
 }
 
-public enum AgentFilterAppEnum: String, AppEnum {
-    case all = "all"
-    case antigravity = "antigravity"
-    case codex = "codex"
-    case grokBuild = "grokBuild"
+// MARK: - Dynamic AgentAppEntity + AgentEntityQuery (macOS 26 / Spotlight / Shortcuts)
 
+/// Dynamic AppEntity backed by `AgentRegistry` + live `UsageStore`, automatically discovering
+/// built-in Agents and any user-configured declarative JSONL / script plugin Agents.
+public struct AgentAppEntity: AppEntity {
     public static let typeDisplayRepresentation: TypeDisplayRepresentation = "AI Agent"
+    public static let defaultQuery = AgentEntityQuery()
 
-    public static let caseDisplayRepresentations: [AgentFilterAppEnum: DisplayRepresentation] = [
-        .all: DisplayRepresentation(title: "全部 Agent"),
-        .antigravity: DisplayRepresentation(title: "Antigravity"),
-        .codex: DisplayRepresentation(title: "Codex"),
-        .grokBuild: DisplayRepresentation(title: "Grok Build（原 Cursor）")
-    ]
+    public static let allIdentifier = "all"
 
-    var agentKind: AgentKind? {
-        switch self {
-        case .all: return nil
-        case .antigravity: return .antigravity
-        case .codex: return .codex
-        case .grokBuild: return .grokBuild
+    public var id: String
+
+    @Property(title: "名称")
+    public var displayName: String
+
+    @Property(title: "简称")
+    public var shortName: String
+
+    public var subtitle: String
+    public var symbolName: String
+
+    public var displayRepresentation: DisplayRepresentation {
+        DisplayRepresentation(
+            title: "\(displayName)",
+            subtitle: subtitle.isEmpty ? nil : "\(subtitle)",
+            image: .init(systemName: symbolName)
+        )
+    }
+
+    public init(id: String, displayName: String, shortName: String, subtitle: String = "", symbolName: String = "cpu") {
+        self.id = id
+        self.subtitle = subtitle
+        self.symbolName = symbolName
+        self.displayName = displayName
+        self.shortName = shortName
+    }
+
+    public init(descriptor: AgentDescriptor) {
+        self.id = descriptor.id.rawValue
+        self.subtitle = descriptor.subtitle
+        self.symbolName = descriptor.symbolName
+        self.displayName = descriptor.displayName
+        self.shortName = descriptor.shortName
+    }
+
+    public static var allAgentsEntity: AgentAppEntity {
+        AgentAppEntity(
+            id: allIdentifier,
+            displayName: "全部 Agent",
+            shortName: "ALL",
+            subtitle: "查看所有已接入的 AI Agent",
+            symbolName: "gauge.with.dots.needle.67percent"
+        )
+    }
+
+    public var targetAgentID: AgentID? {
+        id == Self.allIdentifier ? nil : AgentID(rawValue: id)
+    }
+}
+
+public struct AgentEntityQuery: EntityStringQuery {
+    @Dependency private var store: UsageStore
+
+    public init() {}
+
+    public func entities(for identifiers: [String]) async throws -> [AgentAppEntity] {
+        let all = await currentEntities()
+        let map = Dictionary(uniqueKeysWithValues: all.map { ($0.id, $0) })
+        return identifiers.compactMap { id in
+            if let hit = map[id] { return hit }
+            if id == AgentAppEntity.allIdentifier { return .allAgentsEntity }
+            return AgentAppEntity(descriptor: AgentRegistry.shared.descriptor(for: AgentID(rawValue: id)))
         }
+    }
+
+    public func entities(matching string: String) async throws -> [AgentAppEntity] {
+        let query = string.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let all = await currentEntities()
+        guard !query.isEmpty else { return all }
+        return all.filter { entity in
+            entity.displayName.lowercased().contains(query)
+                || entity.shortName.lowercased().contains(query)
+                || entity.id.lowercased().contains(query)
+                || entity.subtitle.lowercased().contains(query)
+        }
+    }
+
+    public func suggestedEntities() async throws -> [AgentAppEntity] {
+        await currentEntities()
+    }
+
+    @MainActor
+    private func currentEntities() -> [AgentAppEntity] {
+        var seen = Set<String>()
+        var result: [AgentAppEntity] = [.allAgentsEntity]
+        seen.insert(AgentAppEntity.allIdentifier)
+
+        for snap in store.agents {
+            if seen.insert(snap.descriptor.id.rawValue).inserted {
+                result.append(AgentAppEntity(descriptor: snap.descriptor))
+            }
+        }
+        for desc in AgentRegistry.shared.allDescriptors() {
+            if !desc.hideWhenNotDetected && seen.insert(desc.id.rawValue).inserted {
+                result.append(AgentAppEntity(descriptor: desc))
+            }
+        }
+        return result
     }
 }
 
@@ -101,11 +187,11 @@ public struct SwitchHUDModeIntent: AppIntent {
 
 public struct CheckAgentQuotaIntent: AppIntent {
     public static let title: LocalizedStringResource = "查询 Agent 额度与消耗"
-    public static let description = IntentDescription("查看 Antigravity、Codex、Grok Build 的今日 Token 消耗与剩余额度。")
+    public static let description = IntentDescription("查看已接入的任意 AI Agent（含自定义插件 Agent）的今日 Token 消耗与剩余额度。")
     public static var supportedModes: IntentModes { .background }
 
-    @Parameter(title: "Agent", default: .all)
-    public var agent: AgentFilterAppEnum
+    @Parameter(title: "Agent")
+    public var agent: AgentAppEntity?
 
     @Dependency private var store: UsageStore
 
@@ -115,7 +201,7 @@ public struct CheckAgentQuotaIntent: AppIntent {
 
     public init() {}
 
-    public init(agent: AgentFilterAppEnum) {
+    public init(agent: AgentAppEntity?) {
         self.agent = agent
     }
 
@@ -128,17 +214,17 @@ public struct CheckAgentQuotaIntent: AppIntent {
         )
     }
 
-    private static func buildSummaryDialog(snapshot: MonitorSnapshot, filter: AgentFilterAppEnum) -> String {
-        let targets = filter.agentKind.map { kind in
-            snapshot.agents.filter { $0.agent == kind }
+    private static func buildSummaryDialog(snapshot: MonitorSnapshot, filter: AgentAppEntity?) -> String {
+        let targets = filter?.targetAgentID.map { id in
+            snapshot.agents.filter { $0.agent == id }
         } ?? snapshot.agents
 
         let parts = targets.map { snap -> String in
             let today = TokenFormatter.compactTokens(snap.todayTokens.totalTokens)
             if let q = snap.primaryQuota, let rem = q.remainingPercent {
-                return "\(snap.agent.displayName) 今日 \(today)，\(q.windowType.shortLabel)余 \(Int(rem.rounded()))%"
+                return "\(snap.descriptor.displayName) 今日 \(today)，\(q.windowType.shortLabel)余 \(Int(rem.rounded()))%"
             }
-            return "\(snap.agent.displayName) 今日 \(today)"
+            return "\(snap.descriptor.displayName) 今日 \(today)"
         }
         return parts.isEmpty ? "当前暂无可用的 Agent 数据" : parts.joined(separator: "；")
     }
@@ -148,22 +234,22 @@ public struct CheckAgentQuotaIntent: AppIntent {
 public struct AgentQuotaSnippetIntent: SnippetIntent {
     public static let title: LocalizedStringResource = "Agent 额度概览卡片"
 
-    @Parameter(title: "Agent", default: .all)
-    public var agent: AgentFilterAppEnum
+    @Parameter(title: "Agent")
+    public var agent: AgentAppEntity?
 
     @Dependency private var store: UsageStore
 
     public init() {}
 
-    public init(agent: AgentFilterAppEnum) {
+    public init(agent: AgentAppEntity?) {
         self.agent = agent
     }
 
     @MainActor
     public func perform() async throws -> some IntentResult & ShowsSnippetView {
         // Pure read only — safe for repeated system redraws
-        let targetAgents = agent.agentKind.map { kind in
-            store.agents.filter { $0.agent == kind }
+        let targetAgents = agent?.targetAgentID.map { id in
+            store.agents.filter { $0.agent == id }
         } ?? store.agents
 
         return .result(
@@ -198,7 +284,7 @@ private struct AgentQuotaSnippetView: View {
 
             ForEach(agents) { snap in
                 HStack(spacing: 8) {
-                    AgentPillBadge(agent: snap.agent, compact: true)
+                    AgentPillBadge(descriptor: snap.descriptor, compact: true)
                     if let q = snap.primaryQuota, let rem = q.remainingPercent {
                         Text("\(q.windowType.label) 余 \(Int(rem.rounded()))%")
                             .font(.caption.weight(.semibold).monospacedDigit())
@@ -212,7 +298,7 @@ private struct AgentQuotaSnippetView: View {
                     if let tps = snap.activeTokensPerSec {
                         Text(TokenFormatter.speed(tps))
                             .font(.caption2.monospacedDigit())
-                            .foregroundStyle(snap.agent.accentColor)
+                            .foregroundStyle(snap.descriptor.accentColor)
                     }
                 }
             }

@@ -1,62 +1,5 @@
 import Foundation
 
-// MARK: - Agent Identification
-
-public enum AgentKind: String, CaseIterable, Codable, Sendable, Identifiable {
-    case antigravity
-    case codex
-    case grokBuild
-
-    public var id: String { rawValue }
-
-    public var displayName: String {
-        switch self {
-        case .antigravity: return "Antigravity"
-        case .codex: return "Codex"
-        case .grokBuild: return "Grok Build"
-        }
-    }
-
-    public var shortName: String {
-        switch self {
-        case .antigravity: return "AGY"
-        case .codex: return "CDX"
-        case .grokBuild: return "GRK"
-        }
-    }
-
-    public var subtitle: String {
-        switch self {
-        case .antigravity: return "Google Antigravity"
-        case .codex: return "OpenAI Codex"
-        case .grokBuild: return "原 Cursor"
-        }
-    }
-
-    public var symbolName: String {
-        switch self {
-        case .antigravity: return "sparkles"
-        case .codex: return "terminal.fill"
-        case .grokBuild: return "hammer.fill"
-        }
-    }
-
-    public var dashboardURL: URL? {
-        switch self {
-        case .antigravity: return URL(string: "https://antigravity.google/docs/plans")
-        case .codex: return URL(string: "https://chatgpt.com/codex/settings/usage")
-        case .grokBuild: return URL(string: "https://grok.com/dashboard/usage")
-        }
-    }
-
-    public var legacyDashboardURL: URL? {
-        switch self {
-        case .grokBuild: return URL(string: "https://cursor.com/dashboard?tab=usage")
-        default: return nil
-        }
-    }
-}
-
 // MARK: - Token Breakdown
 
 public struct TokenBreakdown: Codable, Sendable, Equatable, Hashable {
@@ -146,7 +89,7 @@ public enum SpeedConfidence: String, Codable, Sendable, Equatable {
 
 public struct TurnUsageEvent: Codable, Sendable, Equatable, Identifiable {
     public var id: String
-    public var agent: AgentKind
+    public var agent: AgentID
     public var sessionId: String
     public var timestamp: Date
     public var modelName: String
@@ -157,7 +100,7 @@ public struct TurnUsageEvent: Codable, Sendable, Equatable, Identifiable {
 
     public init(
         id: String,
-        agent: AgentKind,
+        agent: AgentID,
         sessionId: String,
         timestamp: Date,
         modelName: String,
@@ -193,7 +136,7 @@ public struct TurnUsageEvent: Codable, Sendable, Equatable, Identifiable {
 
 public struct ConversationSession: Codable, Sendable, Equatable, Identifiable {
     public var id: String
-    public var agent: AgentKind
+    public var agent: AgentID
     public var title: String
     public var modelName: String
     public var startedAt: Date
@@ -211,7 +154,7 @@ public struct ConversationSession: Codable, Sendable, Equatable, Identifiable {
 
     public init(
         id: String,
-        agent: AgentKind,
+        agent: AgentID,
         title: String,
         modelName: String,
         startedAt: Date,
@@ -366,11 +309,11 @@ public struct DailyUsagePoint: Codable, Sendable, Equatable, Identifiable {
     public var id: String { "\(dayKey)-\(agent.rawValue)" }
     public var dayKey: String // YYYY-MM-DD in local timezone
     public var date: Date
-    public var agent: AgentKind
+    public var agent: AgentID
     public var tokens: TokenBreakdown
     public var estimatedCostUSD: Double
 
-    public init(dayKey: String, date: Date, agent: AgentKind, tokens: TokenBreakdown, estimatedCostUSD: Double) {
+    public init(dayKey: String, date: Date, agent: AgentID, tokens: TokenBreakdown, estimatedCostUSD: Double) {
         self.dayKey = dayKey
         self.date = date
         self.agent = agent
@@ -380,8 +323,9 @@ public struct DailyUsagePoint: Codable, Sendable, Equatable, Identifiable {
 }
 
 public struct AgentSnapshot: Codable, Sendable, Equatable, Identifiable {
-    public var id: AgentKind { agent }
-    public var agent: AgentKind
+    public var id: AgentID { agent }
+    public var agent: AgentID
+    public var descriptor: AgentDescriptor
     public var isDetected: Bool
     public var planLabel: String?
     public var statusNote: String?
@@ -397,7 +341,8 @@ public struct AgentSnapshot: Codable, Sendable, Equatable, Identifiable {
     public var lastSyncedAt: Date
 
     public init(
-        agent: AgentKind,
+        agent: AgentID,
+        descriptor: AgentDescriptor? = nil,
         isDetected: Bool,
         planLabel: String? = nil,
         statusNote: String? = nil,
@@ -413,6 +358,7 @@ public struct AgentSnapshot: Codable, Sendable, Equatable, Identifiable {
         lastSyncedAt: Date = Date()
     ) {
         self.agent = agent
+        self.descriptor = descriptor ?? AgentRegistry.shared.descriptor(for: agent)
         self.isDetected = isDetected
         self.planLabel = planLabel
         self.statusNote = statusNote
@@ -442,6 +388,7 @@ public struct AgentSnapshot: Codable, Sendable, Equatable, Identifiable {
     /// Compare meaningful display state, ignoring volatile `lastSyncedAt` so unchanged polls skip SwiftUI redraws.
     public static func == (lhs: AgentSnapshot, rhs: AgentSnapshot) -> Bool {
         lhs.agent == rhs.agent
+            && lhs.descriptor == rhs.descriptor
             && lhs.isDetected == rhs.isDetected
             && lhs.planLabel == rhs.planLabel
             && lhs.statusNote == rhs.statusNote
@@ -494,8 +441,8 @@ public struct MonitorSnapshot: Codable, Sendable, Equatable {
         agents.reduce(0) { $0 + $1.monthCostUSD }
     }
 
-    public var lowestQuotaAcrossAgents: (AgentKind, QuotaWindow)? {
-        var best: (AgentKind, QuotaWindow, Double)?
+    public var lowestQuotaAcrossAgents: (AgentID, QuotaWindow)? {
+        var best: (AgentID, QuotaWindow, Double)?
         for snapshot in agents {
             for q in snapshot.quotas {
                 guard let rem = q.remainingPercent else { continue }
