@@ -27,6 +27,9 @@ if [[ ! -x "${BIN_PATH}" ]]; then
 fi
 
 echo "==> Assembling ${APP_BUNDLE}..."
+mkdir -p "${OUT_DIR}"
+# Prevent Spotlight / macOS Apps Launcher from indexing ephemeral dev build bundles in dist/
+touch "${OUT_DIR}/.metadata_never_index"
 rm -rf "${APP_BUNDLE}"
 mkdir -p "${APP_BUNDLE}/Contents/MacOS" "${APP_BUNDLE}/Contents/Resources"
 
